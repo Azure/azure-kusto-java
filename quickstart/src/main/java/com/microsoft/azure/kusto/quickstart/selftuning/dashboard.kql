@@ -1,0 +1,202 @@
+// ============================================================================
+// Tier 1 — Ingestion Insights Dashboard (KQL pack)
+// ============================================================================
+// Drop these queries into an Azure Data Explorer dashboard. They consume the
+// OTELMetrics table shape emitted by ingest-v2 KustoMetricExporter.
+//
+// Run setup once, then seed with DashboardSeeder, then build the dashboard
+// from the panels below.
+// ============================================================================
+
+
+// ─── 0) ONE-TIME SETUP ───────────────────────────────────────────────────────
+// Create the OTELMetrics table matching the ADX OTel Connector schema.
+.create-merge table OTELMetrics (
+    Timestamp:           datetime,
+    MetricName:          string,
+    MetricType:          string,
+    MetricUnit:          string,
+    MetricDescription:   string,
+    MetricValue:         real,
+    Host:                string,
+    ResourceAttributes:  dynamic,
+    MetricAttributes:    dynamic
+)
+
+// Streaming policy lets ingest-v2 push metric rows in near-real-time.
+.alter table OTELMetrics policy streamingingestion enable
+
+// 30-day retention is plenty for an observability table.
+.alter-merge table OTELMetrics policy retention softdelete = 30d
+
+
+// ─── 1) HEADLINE: total egress cost by tenant (last 7d) ──────────────────────
+// What leadership sees first. Should immediately show one tenant dwarfing
+// the others (the "no-compression" antipattern).
+OTELMetrics
+| where Timestamp > ago(7d)
+| where MetricName == "kusto.ingest.bytes.sent"
+| extend db  = tostring(MetricAttributes["kusto.database"]),
+         tbl = tostring(MetricAttributes["kusto.table"])
+| summarize bytes_on_wire = sum(MetricValue) by db, tbl
+| extend GB = format_bytes(toreal(bytes_on_wire), 2)
+| order by bytes_on_wire desc
+
+
+// ─── 2) WASTED BYTES — money set on fire ─────────────────────────────────────
+// Bytes sent on failed streaming attempts / retries. Highlights tenants where
+// the SDK is hemorrhaging egress on doomed requests.
+let sent =
+    OTELMetrics
+    | where Timestamp > ago(7d)
+    | where MetricName == "kusto.ingest.bytes.sent"
+    | summarize s = sum(MetricValue)
+        by tbl = tostring(MetricAttributes["kusto.table"]);
+let waste =
+    OTELMetrics
+    | where Timestamp > ago(7d)
+    | where MetricName == "kusto.ingest.bytes.wasted"
+    | summarize w = sum(MetricValue)
+        by tbl = tostring(MetricAttributes["kusto.table"]);
+sent
+| join kind=leftouter waste on tbl
+| extend bytes_wasted = coalesce(w, 0.0),
+         waste_pct    = 100.0 * coalesce(w, 0.0) / s
+| project tbl, bytes_sent = s, bytes_wasted, waste_pct
+| order by waste_pct desc
+
+
+// ─── 3) TOP ADVISOR SUGGESTIONS firing across the fleet ──────────────────────
+// What the SDK is trying to tell our customers, ranked by frequency.
+OTELMetrics
+| where Timestamp > ago(7d)
+| where MetricName == "kusto.ingest.suggestion.count"
+| extend sid = tostring(MetricAttributes["kusto.advisor.suggestion_id"]),
+         msg = tostring(MetricAttributes["kusto.advisor.suggestion_message"]),
+         tbl = tostring(MetricAttributes["kusto.table"])
+| summarize fires = sum(MetricValue), affected_tables = dcount(tbl), any_msg = any(msg) by sid
+| order by fires desc
+
+
+// ─── 4) HEALTH: success/failure rate by tenant ──────────────────────────────
+let counts =
+    OTELMetrics
+    | where Timestamp > ago(7d)
+    | where MetricName == "kusto.ingest.count"
+    | summarize total = sum(MetricValue)
+        by tbl = tostring(MetricAttributes["kusto.table"]);
+let errs =
+    OTELMetrics
+    | where Timestamp > ago(7d)
+    | where MetricName == "kusto.ingest.errors"
+    | summarize errors = sum(MetricValue)
+        by tbl = tostring(MetricAttributes["kusto.table"]);
+counts
+| join kind=leftouter errs on tbl
+| extend errors        = coalesce(errors, 0.0),
+         success_rate  = round(100.0 * (total - coalesce(errors, 0.0)) / total, 2)
+| project tbl, total, errors, success_rate
+| order by success_rate asc
+
+
+// ─── 5) LATENCY: p50 / p99 over time, per tenant ─────────────────────────────
+OTELMetrics
+| where Timestamp > ago(7d)
+| where MetricName in ("kusto.ingest.duration_sum",
+                       "kusto.ingest.duration_count",
+                       "kusto.ingest.duration_max")
+| extend tbl = tostring(MetricAttributes["kusto.table"])
+| summarize sum_ms = sumif(MetricValue, MetricName == "kusto.ingest.duration_sum"),
+            cnt    = sumif(MetricValue, MetricName == "kusto.ingest.duration_count"),
+            p99_ms = maxif(MetricValue, MetricName == "kusto.ingest.duration_max")
+    by bin(Timestamp, 1h), tbl
+| extend avg_ms = sum_ms / cnt
+| project Timestamp, tbl, avg_ms, p99_ms
+| order by Timestamp asc
+| render timechart
+
+
+// ─── 6) STREAMING FALLBACKS over time ────────────────────────────────────────
+// The signal that Smart Routing would eliminate.
+OTELMetrics
+| where Timestamp > ago(7d)
+| where MetricName == "kusto.ingest.streaming_fallback.count"
+| extend tbl = tostring(MetricAttributes["kusto.table"])
+| summarize fallbacks = sum(MetricValue) by bin(Timestamp, 1h), tbl
+| render timechart
+
+
+// ─── 7) COMPRESSION EFFECTIVENESS by tenant ──────────────────────────────────
+// raw vs on-wire ratio = how well compression is actually working.
+let src =
+    OTELMetrics
+    | where Timestamp > ago(7d)
+    | where MetricName == "kusto.ingest.bytes.source_sum"
+    | summarize source = sum(MetricValue)
+        by tbl = tostring(MetricAttributes["kusto.table"]);
+let comp =
+    OTELMetrics
+    | where Timestamp > ago(7d)
+    | where MetricName == "kusto.ingest.bytes.compressed_sum"
+    | summarize compressed = sum(MetricValue)
+        by tbl = tostring(MetricAttributes["kusto.table"]);
+src
+| join kind=leftouter comp on tbl
+| extend ratio = round(100.0 * compressed / source, 1)
+| project tbl, source_bytes = source, compressed_bytes = compressed, ratio_pct = ratio
+| order by ratio_pct desc
+
+
+// ─── 8) BATCHING EFFICIENCY ─────────────────────────────────────────────────
+// avg blobs per ingest call. <2 means the tenant is paying per-call overhead
+// for nothing — the S5 antipattern.
+OTELMetrics
+| where Timestamp > ago(7d)
+| where MetricName in ("kusto.ingest.batch.size_sum", "kusto.ingest.batch.size_count")
+| extend tbl = tostring(MetricAttributes["kusto.table"])
+| summarize blobs = sumif(MetricValue, MetricName == "kusto.ingest.batch.size_sum"),
+            calls = sumif(MetricValue, MetricName == "kusto.ingest.batch.size_count")
+    by tbl
+| extend avg_batch_size = round(blobs / calls, 1)
+| project tbl, avg_batch_size, total_calls = calls, total_blobs = blobs
+| order by avg_batch_size asc
+
+
+// ─── 9) RETRY STORMS ─────────────────────────────────────────────────────────
+// retries-per-operation. >0.5 means the tenant is retrying on more than half
+// of its ingestions — investigate cluster/network.
+let ops =
+    OTELMetrics
+    | where Timestamp > ago(1d)
+    | where MetricName == "kusto.ingest.count"
+    | summarize total_ops = sum(MetricValue)
+        by tbl = tostring(MetricAttributes["kusto.table"]);
+let rtr =
+    OTELMetrics
+    | where Timestamp > ago(1d)
+    | where MetricName == "kusto.ingest.retry.count"
+    | summarize total_retries = sum(MetricValue)
+        by tbl = tostring(MetricAttributes["kusto.table"]);
+ops
+| join kind=leftouter rtr on tbl
+| extend retries_per_op = round(coalesce(total_retries, 0.0) / total_ops, 2)
+| project tbl, total_ops, total_retries = coalesce(total_retries, 0.0), retries_per_op
+| order by retries_per_op desc
+
+
+// ─── 10) "ONE BIG NUMBER" headline ───────────────────────────────────────────
+// The headline tile leadership wants. "Across your fleet last week, X bytes
+// were sent and Y% of them were wasted on doomed attempts."
+let totals =
+    OTELMetrics
+    | where Timestamp > ago(7d)
+    | summarize total_sent   = sumif(MetricValue, MetricName == "kusto.ingest.bytes.sent"),
+                total_wasted = sumif(MetricValue, MetricName == "kusto.ingest.bytes.wasted"),
+                total_calls  = sumif(MetricValue, MetricName == "kusto.ingest.count"),
+                total_errors = sumif(MetricValue, MetricName == "kusto.ingest.errors");
+totals
+| extend
+    waste_pct  = round(100.0 * total_wasted / total_sent, 2),
+    error_pct  = round(100.0 * total_errors / total_calls, 3),
+    sent_human = format_bytes(total_sent, 2)
+| project total_calls, total_errors, error_pct, sent_human, total_wasted, waste_pct

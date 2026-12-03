@@ -1,0 +1,382 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+package com.microsoft.azure.kusto.ingest.v2.telemetry
+
+import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
+import com.microsoft.azure.kusto.ingest.v2.common.models.ExtendedIngestResponse
+import com.microsoft.azure.kusto.ingest.v2.common.models.IngestKind
+import com.microsoft.azure.kusto.ingest.v2.source.BlobSource
+import com.microsoft.azure.kusto.ingest.v2.source.CompressionType
+import com.microsoft.azure.kusto.ingest.v2.source.FileSource
+import com.microsoft.azure.kusto.ingest.v2.source.IngestionSource
+import com.microsoft.azure.kusto.ingest.v2.source.LocalSource
+import com.microsoft.azure.kusto.ingest.v2.source.StreamSource
+import io.opentelemetry.api.common.Attributes
+import io.opentelemetry.api.trace.Span
+import io.opentelemetry.context.Context
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+
+/**
+ * Cross-cutting helper that wraps a single ingestion call with the full set of
+ * OTel + advisor recording. Pulled into one place so each client doesn't have
+ * to repeat the boilerplate.
+ *
+ * Behavior:
+ * - If [telemetry] is null this becomes a thin pass-through with zero overhead.
+ * - On success: records `ingest.duration`, `ingest.count{outcome=success}`.
+ * - On failure: records `ingest.duration`, `ingest.count{outcome=failure}`,
+ *   `ingest.errors{type, permanent}`, sets span error status.
+ * - Always: increments / decrements `active_operations`, ends span, feeds an
+ *   [OperationRecord] into [advisor].
+ *
+ * Nesting: the outermost call (e.g.
+ * [com.microsoft.azure.kusto.ingest.v2.client.ManagedStreamingIngestClient])
+ * owns the operation and is the only one that emits metrics. Inner calls made
+ * on its behalf (streaming attempts, queued fallback) only emit child spans and
+ * report details (upload time, sizes) into the outer [OutcomeAccumulator], so
+ * one user call is counted exactly once. The active operation is tracked via a
+ * coroutine context element, not the OTel thread-local context.
+ *
+ * The reported `kusto.ingest.kind` is the kind that actually ingested the data
+ * (taken from the returned [ExtendedIngestResponse]), so a managed-streaming
+ * call that fell back to queued is reported as `queued`.
+ */
+internal object IngestRecorder {
+    private val logger =
+        org.slf4j.LoggerFactory.getLogger(IngestRecorder::class.java)
+
+    /**
+     * Minimal data passed back from the ingestion block so the recorder can
+     * compute COGS and advisor metrics without re-deriving them.
+     */
+    data class Outcome(
+        val bytesSource: Long = -1,
+        val bytesCompressed: Long = -1,
+        val bytesWasted: Long = 0,
+        val retries: Int = 0,
+        val fellBackToQueued: Boolean = false,
+        val batchSize: Int = 1,
+        val polls: Int = 0,
+    )
+
+    suspend fun <T> record(
+        telemetry: IngestTelemetry?,
+        advisor: IngestionAdvisor?,
+        spanName: String,
+        kind: IngestKind,
+        database: String,
+        table: String,
+        source: IngestionSource?,
+        block: suspend (span: Span?, outcome: OutcomeAccumulator) -> T,
+    ): T {
+        if (telemetry == null) {
+            // Fast path: no telemetry configured.
+            return block(null, OutcomeAccumulator())
+        }
+
+        val parent = currentCoroutineContext()[ActiveRecording]
+        if (parent != null) {
+            return recordNested(telemetry, parent, spanName, kind, block)
+        }
+
+        val attrs =
+            Attributes.builder()
+                .put(IngestTelemetryAttributes.DATABASE, database)
+                .put(IngestTelemetryAttributes.TABLE, table)
+                .put(
+                    IngestTelemetryAttributes.INGEST_KIND,
+                    kind.toAttr(),
+                )
+                .apply {
+                    source?.let {
+                        put(
+                            IngestTelemetryAttributes.SOURCE_TYPE,
+                            it.attrSourceType(),
+                        )
+                        put(
+                            IngestTelemetryAttributes
+                                .COMPRESSION_TYPE,
+                            it.compressionType.toAttr(),
+                        )
+                    }
+                }
+                .build()
+
+        val span =
+            telemetry.startSpan(
+                name = spanName,
+                attributes = attrs,
+                parentContext = Context.current(),
+            )
+
+        telemetry.activeOperations.add(1, attrs)
+        val outcome = OutcomeAccumulator()
+        val t0 = System.nanoTime()
+        var thrown: Exception? = null
+        var permanent = false
+        var result: T? = null
+
+        try {
+            val r =
+                withContext(ActiveRecording(span, outcome)) {
+                    block(span, outcome)
+                }
+            result = r
+            return r
+        } catch (ex: Exception) {
+            thrown = ex
+            permanent = (ex as? IngestException)?.isPermanent ?: false
+            telemetry.recordException(span, ex, permanent)
+            throw ex
+        } finally {
+            val durationMs = (System.nanoTime() - t0) / 1_000_000.0
+            val outcomeAttr =
+                if (thrown == null) {
+                    IngestTelemetryAttributes.OUTCOME_SUCCESS
+                } else {
+                    IngestTelemetryAttributes.OUTCOME_FAILURE
+                }
+            val effectiveKind =
+                (result as? ExtendedIngestResponse)?.ingestionType
+                    ?: outcome.kind
+                    ?: kind
+            val finalAttrs =
+                attrs.toBuilder()
+                    .put(
+                        IngestTelemetryAttributes.INGEST_KIND,
+                        effectiveKind.toAttr(),
+                    )
+                    .put(IngestTelemetryAttributes.OUTCOME, outcomeAttr)
+                    .build()
+            span.setAllAttributes(finalAttrs)
+            span.setAttribute(
+                IngestTelemetryAttributes.RETRIES,
+                outcome.retries.toLong(),
+            )
+            span.setAttribute(
+                IngestTelemetryAttributes.FALLBACK_TO_QUEUED,
+                outcome.fellBackToQueued,
+            )
+            if (outcome.bytesSource >= 0) {
+                span.setAttribute(
+                    IngestTelemetryAttributes.SOURCE_BYTES,
+                    outcome.bytesSource,
+                )
+            }
+            (result as? ExtendedIngestResponse)
+                ?.ingestResponse
+                ?.ingestionOperationId
+                // Queued ingest without tracking returns an empty ID.
+                ?.takeIf { it.isNotBlank() }
+                ?.let {
+                    span.setAttribute(
+                        IngestTelemetryAttributes.OPERATION_ID,
+                        it,
+                    )
+                }
+
+            telemetry.ingestDuration.record(durationMs, finalAttrs)
+            telemetry.ingestCount.add(1, finalAttrs)
+            telemetry.activeOperations.add(-1, attrs)
+
+            if (thrown != null) {
+                val errAttrs =
+                    finalAttrs
+                        .toBuilder()
+                        .put(
+                            IngestTelemetryAttributes.ERROR_TYPE,
+                            thrown::class.simpleName ?: "Unknown",
+                        )
+                        .put(
+                            IngestTelemetryAttributes
+                                .ERROR_PERMANENT,
+                            permanent,
+                        )
+                        .build()
+                telemetry.errorCount.add(1, errAttrs)
+            }
+
+            // Source / compressed / wasted bytes — emit only when populated.
+            if (outcome.bytesSource >= 0) {
+                telemetry.bytesSource.record(
+                    outcome.bytesSource.toDouble(),
+                    finalAttrs,
+                )
+            }
+            if (outcome.bytesCompressed >= 0) {
+                telemetry.bytesCompressed.record(
+                    outcome.bytesCompressed.toDouble(),
+                    finalAttrs,
+                )
+            }
+            if (outcome.bytesWasted > 0) {
+                telemetry.bytesWasted.add(outcome.bytesWasted, finalAttrs)
+            }
+            if (outcome.retries > 0) {
+                telemetry.retryCount.add(outcome.retries.toLong(), finalAttrs)
+            }
+            if (outcome.fellBackToQueued) {
+                telemetry.streamingFallbackCount.add(1, finalAttrs)
+            }
+            if (outcome.polls > 0) {
+                telemetry.pollCount.add(outcome.polls.toLong(), finalAttrs)
+            }
+            if (outcome.batchSize > 1) {
+                telemetry.batchSize.record(
+                    outcome.batchSize.toDouble(),
+                    finalAttrs,
+                )
+            }
+
+            try {
+                advisor?.record(
+                    OperationRecord(
+                        kind = effectiveKind.toAttr(),
+                        bytesSource = outcome.bytesSource,
+                        bytesCompressed = outcome.bytesCompressed,
+                        bytesWasted = outcome.bytesWasted,
+                        retries = outcome.retries,
+                        fellBackToQueued = outcome.fellBackToQueued,
+                        compressionType =
+                        source?.compressionType?.toAttr()
+                            ?: "none",
+                        batchSize = outcome.batchSize,
+                        polls = outcome.polls,
+                        target = "$database.$table",
+                    ),
+                    span,
+                )
+            } catch (e: Exception) {
+                logger.warn("Ingestion advisor failed; ignoring", e)
+            }
+
+            span.end()
+        }
+    }
+
+    /**
+     * Inner call made on behalf of an outer recorded operation: emit only a
+     * child span (e.g. `kusto.ingest.streaming` per attempt) and share the
+     * outer accumulator. No metrics, so the operation is counted once.
+     */
+    private suspend fun <T> recordNested(
+        telemetry: IngestTelemetry,
+        parent: ActiveRecording,
+        spanName: String,
+        kind: IngestKind,
+        block: suspend (span: Span?, outcome: OutcomeAccumulator) -> T,
+    ): T {
+        val child =
+            telemetry.startSpan(
+                name = "$spanName.${kind.toAttr()}",
+                attributes =
+                Attributes.of(
+                    IngestTelemetryAttributes.INGEST_KIND,
+                    kind.toAttr(),
+                ),
+                parentContext = Context.root().with(parent.span),
+            )
+        // The last path tried decides the reported kind, even if it fails.
+        parent.outcome.kind = kind
+        try {
+            return block(child, parent.outcome)
+        } catch (ex: Exception) {
+            telemetry.recordException(
+                child,
+                ex,
+                (ex as? IngestException)?.isPermanent ?: false,
+            )
+            throw ex
+        } finally {
+            child.end()
+        }
+    }
+
+    /**
+     * Returns the accumulator of the operation currently being recorded in this
+     * coroutine, or null when telemetry is off / no operation is active.
+     */
+    suspend fun currentOutcome(): OutcomeAccumulator? =
+        currentCoroutineContext()[ActiveRecording]?.outcome
+
+    /** Records a blob upload duration, tagged with the target table. */
+    fun recordUpload(
+        telemetry: IngestTelemetry?,
+        database: String,
+        table: String,
+        durationMs: Double,
+    ) {
+        telemetry
+            ?.uploadDuration
+            ?.record(
+                durationMs,
+                Attributes.of(
+                    IngestTelemetryAttributes.DATABASE,
+                    database,
+                    IngestTelemetryAttributes.TABLE,
+                    table,
+                ),
+            )
+    }
+
+    private class ActiveRecording(
+        val span: Span,
+        val outcome: OutcomeAccumulator,
+    ) : AbstractCoroutineContextElement(ActiveRecording) {
+        companion object Key : CoroutineContext.Key<ActiveRecording>
+    }
+
+    /** Mutable holder the inner block uses to report observed metrics. */
+    class OutcomeAccumulator {
+        var bytesSource: Long = -1
+        var bytesCompressed: Long = -1
+        var bytesWasted: Long = 0
+        var retries: Int = 0
+        var fellBackToQueued: Boolean = false
+        var batchSize: Int = 1
+        var polls: Int = 0
+
+        /** Overrides the reported kind when the result doesn't carry one. */
+        var kind: IngestKind? = null
+    }
+
+    private fun IngestKind.toAttr(): String =
+        when (this) {
+            IngestKind.STREAMING -> IngestTelemetryAttributes.KIND_STREAMING
+            IngestKind.QUEUED -> IngestTelemetryAttributes.KIND_QUEUED
+        }
+
+    private fun CompressionType.toAttr(): String =
+        when (this) {
+            CompressionType.GZIP -> "gzip"
+            CompressionType.ZIP -> "zip"
+            CompressionType.NONE -> "none"
+        }
+
+    private fun IngestionSource.attrSourceType(): String =
+        when (this) {
+            is BlobSource -> IngestTelemetryAttributes.SOURCE_BLOB
+            is FileSource -> IngestTelemetryAttributes.SOURCE_FILE
+            is StreamSource -> IngestTelemetryAttributes.SOURCE_STREAM
+            is LocalSource -> IngestTelemetryAttributes.SOURCE_FILE
+            else -> "unknown"
+        }
+
+    /**
+     * Best-effort source size lookup. Returns -1 if the source doesn't
+     * advertise a size. Never throws.
+     */
+    fun safeSourceSize(source: IngestionSource): Long {
+        return runCatching {
+            when (source) {
+                is BlobSource -> source.size() ?: -1L
+                is LocalSource -> source.size() ?: -1L
+                else -> -1L
+            }
+        }
+            .getOrDefault(-1L)
+    }
+}

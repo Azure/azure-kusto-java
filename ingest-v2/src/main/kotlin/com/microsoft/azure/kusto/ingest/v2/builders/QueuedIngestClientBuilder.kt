@@ -12,6 +12,10 @@ import com.microsoft.azure.kusto.ingest.v2.uploader.IUploader
 class QueuedIngestClientBuilder private constructor(private val dmUrl: String) :
     BaseIngestClientBuilder<QueuedIngestClientBuilder>() {
 
+    init {
+        clusterUriForTelemetry = dmUrl
+    }
+
     override fun self(): QueuedIngestClientBuilder = this
 
     companion object {
@@ -93,6 +97,7 @@ class QueuedIngestClientBuilder private constructor(private val dmUrl: String) :
                     maxConcurrency = this.maxConcurrency,
                     maxDataSize = this.maxDataSize,
                 )
+        val resolved = resolveTelemetry()
         return QueuedIngestClient(
             apiClient = apiClient,
             // TODO Question if this is redundant. ConfigurationCache is already held by
@@ -100,6 +105,9 @@ class QueuedIngestClientBuilder private constructor(private val dmUrl: String) :
             cachedConfiguration = effectiveConfiguration,
             uploader = effectiveUploader,
             shouldDisposeUploader = closeUploader,
+            telemetry = resolved.telemetry,
+            advisor = resolved.advisor,
+            ownsTelemetry = resolved.owns,
         )
     }
 }

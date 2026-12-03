@@ -100,7 +100,8 @@ public class QueuedIngestV2 {
             // Create queued ingest client using the new v2 API
             queuedIngestClient = QueuedIngestClientBuilder.create(engineEndpoint)
                     .withAuthentication(credential)
-                    .withMaxConcurrency(10) // Set maximum concurrent uploads
+                    .withMaxConcurrency(10)
+                    // Set maximum concurrent uploads
                     .build();
 
             System.out.println("Queued Ingest Client created successfully");

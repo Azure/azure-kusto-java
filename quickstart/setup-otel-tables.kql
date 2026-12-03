@@ -1,0 +1,49 @@
+// Kusto table setup for OpenTelemetry telemetry data
+//
+// Schema follows the official Azure Data Explorer OTel Connector:
+//   https://learn.microsoft.com/en-us/azure/data-explorer/open-telemetry-connector
+//
+// Run this in Azure Data Explorer Web UI or Kusto.Explorer
+// against the target database (e.g. 'e2e'). Run each command separately.
+
+// -- Traces table --
+.create-merge table OTELTraces (
+    TraceID: string,
+    SpanID: string,
+    ParentID: string,
+    SpanName: string,
+    SpanStatus: string,
+    SpanKind: string,
+    StartTime: datetime,
+    EndTime: datetime,
+    ResourceAttributes: dynamic,
+    TraceAttributes: dynamic,
+    Events: dynamic,
+    Links: dynamic
+)
+
+// -- Metrics table --
+.create-merge table OTELMetrics (
+    Timestamp: datetime,
+    MetricName: string,
+    MetricType: string,
+    MetricUnit: string,
+    MetricDescription: string,
+    MetricValue: real,
+    Host: string,
+    ResourceAttributes: dynamic,
+    MetricAttributes: dynamic
+)
+
+// -- Make telemetry show up quickly --
+// The SDK exporters use *queued* ingestion, so the batching policy (not the
+// streaming policy) decides how fast rows appear. Default is 5 minutes;
+// 20 seconds is the documented "low latency" setting (minimum allowed: 10s).
+// https://learn.microsoft.com/kusto/management/batching-policy
+.alter tables (OTELTraces, OTELMetrics) policy ingestionbatching
+```
+{"MaximumBatchingTimeSpan": "00:00:20", "MaximumNumberOfItems": 500, "MaximumRawDataSizeMB": 1024}
+```
+
+// -- Verify tables created --
+.show tables | where TableName startswith "OTEL"

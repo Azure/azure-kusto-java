@@ -62,6 +62,11 @@ internal constructor(
     private val streamingIngestClient: StreamingIngestClient,
     private val queuedIngestClient: QueuedIngestClient,
     private val managedStreamingPolicy: ManagedStreamingPolicy,
+    internal val telemetry: com.microsoft.azure.kusto.ingest.v2.telemetry.IngestTelemetry? =
+        null,
+    internal val advisor: com.microsoft.azure.kusto.ingest.v2.telemetry.IngestionAdvisor? =
+        null,
+    internal val ownsTelemetry: Boolean = false,
 ) : IngestClient {
 
     private val logger =
@@ -103,26 +108,49 @@ internal constructor(
                     .build()
                     .withFormatFromSource(source)
 
-        return when (source) {
-            is BlobSource ->
-                ingestBlobAsync(
-                    source,
-                    database,
-                    table,
-                    effectiveProperties,
-                )
-            is LocalSource ->
-                ingestLocalAsync(
-                    source,
-                    database,
-                    table,
-                    effectiveProperties,
-                )
-            else ->
-                throw IllegalArgumentException(
-                    "Unsupported source type: ${source::class.simpleName}",
-                )
-        }
+        // Wrap with a single outer span/metrics record covering the
+        // streaming-attempt-then-maybe-queued-fallback path, so dashboards see
+        // exactly one ingest_count{kind=streaming|queued, outcome=...} per call.
+        return com.microsoft.azure.kusto.ingest.v2.telemetry.IngestRecorder
+            .record(
+                telemetry = telemetry,
+                advisor = advisor,
+                spanName = "kusto.ingest",
+                // Optimistic: starts as STREAMING; will be re-tagged on fallback.
+                kind =
+                com.microsoft.azure.kusto.ingest.v2.common
+                    .models
+                    .IngestKind
+                    .STREAMING,
+                database = database,
+                table = table,
+                source = source,
+            ) { _, outcome ->
+                outcome.bytesSource =
+                    com.microsoft.azure.kusto.ingest.v2.telemetry
+                        .IngestRecorder
+                        .safeSourceSize(source)
+                when (source) {
+                    is BlobSource ->
+                        ingestBlobAsync(
+                            source,
+                            database,
+                            table,
+                            effectiveProperties,
+                        )
+                    is LocalSource ->
+                        ingestLocalAsync(
+                            source,
+                            database,
+                            table,
+                            effectiveProperties,
+                        )
+                    else ->
+                        throw IllegalArgumentException(
+                            "Unsupported source type: ${source::class.simpleName}",
+                        )
+                }
+            }
     }
 
     override suspend fun getOperationSummaryAsync(
@@ -165,6 +193,13 @@ internal constructor(
             queuedIngestClient.close()
         } catch (e: Exception) {
             logger.warn("Error closing queued ingest client", e)
+        }
+        if (ownsTelemetry) {
+            try {
+                telemetry?.close()
+            } catch (e: Exception) {
+                logger.warn("Error closing owned telemetry", e)
+            }
         }
     }
 
@@ -304,6 +339,9 @@ internal constructor(
         var startTime: Long
         var currentAttempt = 1u
         var lastException: Exception? = null
+        val telemetryOutcome =
+            com.microsoft.azure.kusto.ingest.v2.telemetry.IngestRecorder
+                .currentOutcome()
         val result =
             managedStreamingPolicy.retryPolicy.runWithRetry(
                 action = { attempt: UInt ->
@@ -311,6 +349,7 @@ internal constructor(
                         Instant.now(Clock.systemUTC())
                             .toEpochMilli()
                     currentAttempt = attempt
+                    telemetryOutcome?.retries = (attempt - 1u).toInt()
                     val result =
                         streamingIngestClient.ingestAsync(
                             database,
@@ -349,6 +388,11 @@ internal constructor(
                         isPermanent: Boolean,
                     ->
                     lastException = ex
+                    telemetryOutcome?.let { o ->
+                        if (o.bytesSource > 0) {
+                            o.bytesWasted += o.bytesSource
+                        }
+                    }
                     decideOnException(
                         source,
                         database,
@@ -370,6 +414,7 @@ internal constructor(
             currentAttempt,
             lastException?.message,
         )
+        telemetryOutcome?.fellBackToQueued = true
         return invokeQueuedIngestionAsync(database, table, source, props)
     }
 

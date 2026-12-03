@@ -1,0 +1,273 @@
+// KQL behind every tile in adx-dashboard-telemetry.json (same text, same order).
+// Paste any block into https://dataexplorer.azure.com with the two lines below
+// run first; the dashboard supplies _startTime/_endTime from its time picker.
+//
+// Tables follow the ADX OpenTelemetry connector schema:
+//   https://learn.microsoft.com/azure/data-explorer/open-telemetry-connector
+// One row in OTELTraces with SpanName == "kusto.ingest" = one ingest call.
+// OTELMetrics values are per export interval (delta), so add them with sum().
+// Histograms are stored as <name>_sum / _count / _min / _max rows.
+
+let _startTime = ago(1h);
+let _endTime = now();
+
+// ═══ Page: Overview ═══
+
+// -- Ingestions (card) --
+OTELTraces
+| where StartTime between (_startTime .. _endTime) and SpanName == "kusto.ingest"
+| extend Kind = tostring(TraceAttributes["kusto.ingest.kind"]),
+         Outcome = tostring(TraceAttributes["kusto.ingest.outcome"]),
+         Db = tostring(TraceAttributes["kusto.database"]),
+         Table = tostring(TraceAttributes["kusto.table"]),
+         Bytes = tolong(TraceAttributes["kusto.source.bytes"]),
+         Retries = tolong(TraceAttributes["kusto.ingest.retries"]),
+         FellBack = tobool(TraceAttributes["kusto.ingest.fallback_to_queued"]),
+         ErrorType = tostring(TraceAttributes["kusto.error.type"]),
+         DurationMs = (EndTime - StartTime) / 1ms
+| count
+
+// -- Success rate % (card) --
+OTELTraces
+| where StartTime between (_startTime .. _endTime) and SpanName == "kusto.ingest"
+| extend Kind = tostring(TraceAttributes["kusto.ingest.kind"]),
+         Outcome = tostring(TraceAttributes["kusto.ingest.outcome"]),
+         Db = tostring(TraceAttributes["kusto.database"]),
+         Table = tostring(TraceAttributes["kusto.table"]),
+         Bytes = tolong(TraceAttributes["kusto.source.bytes"]),
+         Retries = tolong(TraceAttributes["kusto.ingest.retries"]),
+         FellBack = tobool(TraceAttributes["kusto.ingest.fallback_to_queued"]),
+         ErrorType = tostring(TraceAttributes["kusto.error.type"]),
+         DurationMs = (EndTime - StartTime) / 1ms
+| summarize round(100.0 * countif(Outcome == "success") / count(), 2)
+
+// -- P95 latency (ms) (card) --
+OTELTraces
+| where StartTime between (_startTime .. _endTime) and SpanName == "kusto.ingest"
+| extend Kind = tostring(TraceAttributes["kusto.ingest.kind"]),
+         Outcome = tostring(TraceAttributes["kusto.ingest.outcome"]),
+         Db = tostring(TraceAttributes["kusto.database"]),
+         Table = tostring(TraceAttributes["kusto.table"]),
+         Bytes = tolong(TraceAttributes["kusto.source.bytes"]),
+         Retries = tolong(TraceAttributes["kusto.ingest.retries"]),
+         FellBack = tobool(TraceAttributes["kusto.ingest.fallback_to_queued"]),
+         ErrorType = tostring(TraceAttributes["kusto.error.type"]),
+         DurationMs = (EndTime - StartTime) / 1ms
+| summarize round(percentile(DurationMs, 95), 0)
+
+// -- Data sent (MB) (card) --
+OTELTraces
+| where StartTime between (_startTime .. _endTime) and SpanName == "kusto.ingest"
+| extend Kind = tostring(TraceAttributes["kusto.ingest.kind"]),
+         Outcome = tostring(TraceAttributes["kusto.ingest.outcome"]),
+         Db = tostring(TraceAttributes["kusto.database"]),
+         Table = tostring(TraceAttributes["kusto.table"]),
+         Bytes = tolong(TraceAttributes["kusto.source.bytes"]),
+         Retries = tolong(TraceAttributes["kusto.ingest.retries"]),
+         FellBack = tobool(TraceAttributes["kusto.ingest.fallback_to_queued"]),
+         ErrorType = tostring(TraceAttributes["kusto.error.type"]),
+         DurationMs = (EndTime - StartTime) / 1ms
+| summarize round(sum(Bytes) / 1048576.0, 2)
+
+// -- Ingestions per minute by kind (timechart) --
+OTELTraces
+| where StartTime between (_startTime .. _endTime) and SpanName == "kusto.ingest"
+| extend Kind = tostring(TraceAttributes["kusto.ingest.kind"]),
+         Outcome = tostring(TraceAttributes["kusto.ingest.outcome"]),
+         Db = tostring(TraceAttributes["kusto.database"]),
+         Table = tostring(TraceAttributes["kusto.table"]),
+         Bytes = tolong(TraceAttributes["kusto.source.bytes"]),
+         Retries = tolong(TraceAttributes["kusto.ingest.retries"]),
+         FellBack = tobool(TraceAttributes["kusto.ingest.fallback_to_queued"]),
+         ErrorType = tostring(TraceAttributes["kusto.error.type"]),
+         DurationMs = (EndTime - StartTime) / 1ms
+| summarize Ingestions = count() by bin(StartTime, 1m), Kind
+
+// -- Latency P50 / P95 by kind (ms) (timechart) --
+OTELTraces
+| where StartTime between (_startTime .. _endTime) and SpanName == "kusto.ingest"
+| extend Kind = tostring(TraceAttributes["kusto.ingest.kind"]),
+         Outcome = tostring(TraceAttributes["kusto.ingest.outcome"]),
+         Db = tostring(TraceAttributes["kusto.database"]),
+         Table = tostring(TraceAttributes["kusto.table"]),
+         Bytes = tolong(TraceAttributes["kusto.source.bytes"]),
+         Retries = tolong(TraceAttributes["kusto.ingest.retries"]),
+         FellBack = tobool(TraceAttributes["kusto.ingest.fallback_to_queued"]),
+         ErrorType = tostring(TraceAttributes["kusto.error.type"]),
+         DurationMs = (EndTime - StartTime) / 1ms
+| summarize P50 = percentile(DurationMs, 50), P95 = percentile(DurationMs, 95) by bin(StartTime, 1m), Kind
+
+// -- Kind split (managed fallback shows as queued) (pie) --
+OTELTraces
+| where StartTime between (_startTime .. _endTime) and SpanName == "kusto.ingest"
+| extend Kind = tostring(TraceAttributes["kusto.ingest.kind"]),
+         Outcome = tostring(TraceAttributes["kusto.ingest.outcome"]),
+         Db = tostring(TraceAttributes["kusto.database"]),
+         Table = tostring(TraceAttributes["kusto.table"]),
+         Bytes = tolong(TraceAttributes["kusto.source.bytes"]),
+         Retries = tolong(TraceAttributes["kusto.ingest.retries"]),
+         FellBack = tobool(TraceAttributes["kusto.ingest.fallback_to_queued"]),
+         ErrorType = tostring(TraceAttributes["kusto.error.type"]),
+         DurationMs = (EndTime - StartTime) / 1ms
+| summarize count() by Kind
+
+// -- Per table (table) --
+OTELTraces
+| where StartTime between (_startTime .. _endTime) and SpanName == "kusto.ingest"
+| extend Kind = tostring(TraceAttributes["kusto.ingest.kind"]),
+         Outcome = tostring(TraceAttributes["kusto.ingest.outcome"]),
+         Db = tostring(TraceAttributes["kusto.database"]),
+         Table = tostring(TraceAttributes["kusto.table"]),
+         Bytes = tolong(TraceAttributes["kusto.source.bytes"]),
+         Retries = tolong(TraceAttributes["kusto.ingest.retries"]),
+         FellBack = tobool(TraceAttributes["kusto.ingest.fallback_to_queued"]),
+         ErrorType = tostring(TraceAttributes["kusto.error.type"]),
+         DurationMs = (EndTime - StartTime) / 1ms
+| summarize Ingestions = count(), Failures = countif(Outcome != "success"), MB = round(sum(Bytes) / 1048576.0, 2), P95ms = round(percentile(DurationMs, 95), 0) by Db, Table, Kind
+| order by Ingestions desc
+
+// ═══ Page: Reliability ═══
+
+// -- Failures by error type (timechart) --
+OTELTraces
+| where StartTime between (_startTime .. _endTime) and SpanName == "kusto.ingest"
+| extend Kind = tostring(TraceAttributes["kusto.ingest.kind"]),
+         Outcome = tostring(TraceAttributes["kusto.ingest.outcome"]),
+         Db = tostring(TraceAttributes["kusto.database"]),
+         Table = tostring(TraceAttributes["kusto.table"]),
+         Bytes = tolong(TraceAttributes["kusto.source.bytes"]),
+         Retries = tolong(TraceAttributes["kusto.ingest.retries"]),
+         FellBack = tobool(TraceAttributes["kusto.ingest.fallback_to_queued"]),
+         ErrorType = tostring(TraceAttributes["kusto.error.type"]),
+         DurationMs = (EndTime - StartTime) / 1ms
+| where Outcome != "success"
+| summarize Failures = count() by bin(StartTime, 1m), ErrorType
+
+// -- Retries and fallbacks to queued (timechart) --
+OTELTraces
+| where StartTime between (_startTime .. _endTime) and SpanName == "kusto.ingest"
+| extend Kind = tostring(TraceAttributes["kusto.ingest.kind"]),
+         Outcome = tostring(TraceAttributes["kusto.ingest.outcome"]),
+         Db = tostring(TraceAttributes["kusto.database"]),
+         Table = tostring(TraceAttributes["kusto.table"]),
+         Bytes = tolong(TraceAttributes["kusto.source.bytes"]),
+         Retries = tolong(TraceAttributes["kusto.ingest.retries"]),
+         FellBack = tobool(TraceAttributes["kusto.ingest.fallback_to_queued"]),
+         ErrorType = tostring(TraceAttributes["kusto.error.type"]),
+         DurationMs = (EndTime - StartTime) / 1ms
+| summarize Retries = sum(Retries), Fallbacks = countif(FellBack) by bin(StartTime, 1m)
+
+// -- Error breakdown (table) --
+OTELTraces
+| where StartTime between (_startTime .. _endTime) and SpanName == "kusto.ingest"
+| extend Kind = tostring(TraceAttributes["kusto.ingest.kind"]),
+         Outcome = tostring(TraceAttributes["kusto.ingest.outcome"]),
+         Db = tostring(TraceAttributes["kusto.database"]),
+         Table = tostring(TraceAttributes["kusto.table"]),
+         Bytes = tolong(TraceAttributes["kusto.source.bytes"]),
+         Retries = tolong(TraceAttributes["kusto.ingest.retries"]),
+         FellBack = tobool(TraceAttributes["kusto.ingest.fallback_to_queued"]),
+         ErrorType = tostring(TraceAttributes["kusto.error.type"]),
+         DurationMs = (EndTime - StartTime) / 1ms
+| where Outcome != "success"
+| summarize Count = count(), Permanent = countif(tobool(TraceAttributes["kusto.error.permanent"])), LastSeen = max(StartTime) by ErrorType, Kind, Table
+| order by Count desc
+
+// -- Recent failures (table) --
+OTELTraces
+| where StartTime between (_startTime .. _endTime) and SpanName == "kusto.ingest"
+| extend Kind = tostring(TraceAttributes["kusto.ingest.kind"]),
+         Outcome = tostring(TraceAttributes["kusto.ingest.outcome"]),
+         Db = tostring(TraceAttributes["kusto.database"]),
+         Table = tostring(TraceAttributes["kusto.table"]),
+         Bytes = tolong(TraceAttributes["kusto.source.bytes"]),
+         Retries = tolong(TraceAttributes["kusto.ingest.retries"]),
+         FellBack = tobool(TraceAttributes["kusto.ingest.fallback_to_queued"]),
+         ErrorType = tostring(TraceAttributes["kusto.error.type"]),
+         DurationMs = (EndTime - StartTime) / 1ms
+| where Outcome != "success"
+| project StartTime, Kind, Table, ErrorType, DurationMs = round(DurationMs, 0), TraceID
+| order by StartTime desc
+| take 50
+
+// ═══ Page: Cost & Advisor ═══
+
+// -- MB sent per minute by kind (timechart) --
+OTELTraces
+| where StartTime between (_startTime .. _endTime) and SpanName == "kusto.ingest"
+| extend Kind = tostring(TraceAttributes["kusto.ingest.kind"]),
+         Outcome = tostring(TraceAttributes["kusto.ingest.outcome"]),
+         Db = tostring(TraceAttributes["kusto.database"]),
+         Table = tostring(TraceAttributes["kusto.table"]),
+         Bytes = tolong(TraceAttributes["kusto.source.bytes"]),
+         Retries = tolong(TraceAttributes["kusto.ingest.retries"]),
+         FellBack = tobool(TraceAttributes["kusto.ingest.fallback_to_queued"]),
+         ErrorType = tostring(TraceAttributes["kusto.error.type"]),
+         DurationMs = (EndTime - StartTime) / 1ms
+| summarize MB = sum(Bytes) / 1048576.0 by bin(StartTime, 1m), Kind
+
+// -- Average payload size by kind (KB) (column) --
+OTELTraces
+| where StartTime between (_startTime .. _endTime) and SpanName == "kusto.ingest"
+| extend Kind = tostring(TraceAttributes["kusto.ingest.kind"]),
+         Outcome = tostring(TraceAttributes["kusto.ingest.outcome"]),
+         Db = tostring(TraceAttributes["kusto.database"]),
+         Table = tostring(TraceAttributes["kusto.table"]),
+         Bytes = tolong(TraceAttributes["kusto.source.bytes"]),
+         Retries = tolong(TraceAttributes["kusto.ingest.retries"]),
+         FellBack = tobool(TraceAttributes["kusto.ingest.fallback_to_queued"]),
+         ErrorType = tostring(TraceAttributes["kusto.error.type"]),
+         DurationMs = (EndTime - StartTime) / 1ms
+| summarize AvgKB = round(avg(Bytes) / 1024.0, 1) by Kind
+
+// -- Average blob upload time (ms) — queued (timechart) --
+OTELMetrics
+| where Timestamp between (_startTime .. _endTime) and MetricName == "kusto.ingest.upload.duration_sum"
+| summarize Sum = sum(MetricValue) by bin(Timestamp, 1m)
+| join kind=inner (
+    OTELMetrics
+    | where Timestamp between (_startTime .. _endTime) and MetricName == "kusto.ingest.upload.duration_count"
+    | summarize Count = sum(MetricValue) by bin(Timestamp, 1m)
+) on Timestamp
+| project Timestamp, AvgUploadMs = Sum / Count
+
+// -- Bytes wasted on failed streaming attempts (MB) (card) --
+print WastedMB = round(coalesce(toscalar(OTELMetrics | where Timestamp between (_startTime .. _endTime) and MetricName == "kusto.ingest.bytes.wasted" | summarize sum(MetricValue)), 0.0) / 1048576.0, 3)
+
+// -- Advisor suggestions (table) --
+OTELTraces
+| where StartTime between (_startTime .. _endTime)
+| mv-expand Event = Events
+| where tostring(Event.Name) == "kusto.advisor.suggestion"
+| summarize Times = count(), LastSeen = max(todatetime(Event.Timestamp)) by Id = tostring(Event.Attributes["kusto.advisor.suggestion_id"]), Suggestion = tostring(Event.Attributes["kusto.advisor.suggestion_message"])
+| order by LastSeen desc
+
+// ═══ Page: Traces ═══
+
+// -- Recent ingest operations (table) --
+OTELTraces
+| where StartTime between (_startTime .. _endTime) and SpanName == "kusto.ingest"
+| extend Kind = tostring(TraceAttributes["kusto.ingest.kind"]),
+         Outcome = tostring(TraceAttributes["kusto.ingest.outcome"]),
+         Db = tostring(TraceAttributes["kusto.database"]),
+         Table = tostring(TraceAttributes["kusto.table"]),
+         Bytes = tolong(TraceAttributes["kusto.source.bytes"]),
+         Retries = tolong(TraceAttributes["kusto.ingest.retries"]),
+         FellBack = tobool(TraceAttributes["kusto.ingest.fallback_to_queued"]),
+         ErrorType = tostring(TraceAttributes["kusto.error.type"]),
+         DurationMs = (EndTime - StartTime) / 1ms
+| join kind=leftouter (
+    OTELTraces
+    | where StartTime between (_startTime .. _endTime) and SpanName startswith "kusto.ingest."
+    | summarize Attempts = count() by TraceID
+) on TraceID
+| project StartTime, Kind, Outcome, Table, DurationMs = round(DurationMs, 0), KB = round(Bytes / 1024.0, 1), InnerCalls = coalesce(Attempts, 0), Retries, FellBack, OperationId = tostring(TraceAttributes["kusto.ingest.operation_id"]), TraceID
+| order by StartTime desc
+| take 200
+
+// -- Inner calls made by managed streaming (table) --
+OTELTraces
+| where StartTime between (_startTime .. _endTime) and SpanName startswith "kusto.ingest."
+| project StartTime, SpanName, SpanStatus, DurationMs = round((EndTime - StartTime) / 1ms, 0), TraceID, ParentID
+| order by StartTime desc
+| take 200

@@ -13,6 +13,11 @@ import com.microsoft.azure.kusto.ingest.v2.uploader.IUploader
 class ManagedStreamingIngestClientBuilder
 private constructor(private val dmUrl: String) :
     BaseIngestClientBuilder<ManagedStreamingIngestClientBuilder>() {
+
+    init {
+        clusterUriForTelemetry = dmUrl
+    }
+
     override fun self(): ManagedStreamingIngestClientBuilder = this
 
     private var managedStreamingPolicy: ManagedStreamingPolicy? = null
@@ -70,6 +75,14 @@ private constructor(private val dmUrl: String) :
                     maxDataSize = this.maxDataSize,
                 )
 
+        val effectiveManagedStreamingPolicy =
+            managedStreamingPolicy ?: DEFAULT_MANAGED_STREAMING_POLICY
+
+        // Resolve telemetry once at the outer level — both inner clients share
+        // the same IngestTelemetry instance so we don't double-export, and
+        // only the outer client owns the lifecycle.
+        val resolved = resolveTelemetry()
+
         val queuedIngestClient =
             QueuedIngestClientBuilder.create(this.dmUrl)
                 .withConfiguration(effectiveConfiguration)
@@ -83,6 +96,10 @@ private constructor(private val dmUrl: String) :
                 )
                 .withAuthentication(this.tokenCredential!!)
                 .withUploader(effectiveUploader, closeUploader)
+                .withSharedTelemetry(
+                    resolved.telemetry,
+                    resolved.advisor,
+                )
                 .apply {
                     s2sTokenProvider?.let { provider ->
                         s2sFabricPrivateLinkAccessContext?.let { context,
@@ -96,8 +113,6 @@ private constructor(private val dmUrl: String) :
                 }
                 .build()
 
-        val effectiveManagedStreamingPolicy =
-            managedStreamingPolicy ?: DEFAULT_MANAGED_STREAMING_POLICY
         val streamingIngestClient =
             StreamingIngestClientBuilder.create(this.dmUrl)
                 .withClientDetails(
@@ -109,6 +124,10 @@ private constructor(private val dmUrl: String) :
                         .effectiveUserNameForTracing,
                 )
                 .withAuthentication(this.tokenCredential!!)
+                .withSharedTelemetry(
+                    resolved.telemetry,
+                    resolved.advisor,
+                )
                 .apply {
                     s2sTokenProvider?.let { provider ->
                         s2sFabricPrivateLinkAccessContext?.let { context,
@@ -126,6 +145,9 @@ private constructor(private val dmUrl: String) :
             streamingIngestClient,
             queuedIngestClient,
             effectiveManagedStreamingPolicy,
+            telemetry = resolved.telemetry,
+            advisor = resolved.advisor,
+            ownsTelemetry = resolved.owns,
         )
     }
 }

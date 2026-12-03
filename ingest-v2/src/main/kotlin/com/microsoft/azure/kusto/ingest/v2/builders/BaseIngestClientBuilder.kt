@@ -9,8 +9,15 @@ import com.microsoft.azure.kusto.ingest.v2.UPLOAD_CONTAINER_MAX_DATA_SIZE_BYTES
 import com.microsoft.azure.kusto.ingest.v2.common.ConfigurationCache
 import com.microsoft.azure.kusto.ingest.v2.common.models.ClientDetails
 import com.microsoft.azure.kusto.ingest.v2.common.models.S2SToken
+import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestTelemetry
+import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestionAdvisor
+import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestionAdvisorConfig
+import com.microsoft.azure.kusto.ingest.v2.telemetry.OwnedTelemetryFactory
+import com.microsoft.azure.kusto.ingest.v2.telemetry.TelemetryConfig
+import com.microsoft.azure.kusto.ingest.v2.telemetry.TelemetryTables
 import com.microsoft.azure.kusto.ingest.v2.uploader.IUploader
 import com.microsoft.azure.kusto.ingest.v2.uploader.ManagedUploader
+import io.opentelemetry.api.OpenTelemetry
 
 abstract class BaseIngestClientBuilder<T : BaseIngestClientBuilder<T>> {
     protected var tokenCredential: TokenCredential? = null
@@ -27,6 +34,27 @@ abstract class BaseIngestClientBuilder<T : BaseIngestClientBuilder<T>> {
     protected var uploader: IUploader? = null
     protected var closeUploader: Boolean = false
     protected var configuration: ConfigurationCache? = null
+
+    // Telemetry: defaults to Disabled (no-op, zero overhead). Resolved into an
+    // [IngestTelemetry] instance during build(). Callers can either bring their
+    // own [OpenTelemetry] or have the SDK construct one that exports directly
+    // into ADX.
+    protected var telemetryConfig: TelemetryConfig = TelemetryConfig.Disabled
+    protected var advisorConfig: IngestionAdvisorConfig? = null
+
+    // Optional pre-resolved telemetry (used by ManagedStreamingIngestClientBuilder
+    // to share a single IngestTelemetry instance with its inner queued/streaming
+    // clients, avoiding double export).
+    protected var prebuiltTelemetry: IngestTelemetry? = null
+    protected var prebuiltAdvisor: IngestionAdvisor? = null
+    protected var ownsTelemetry: Boolean = false
+
+    /**
+     * Cluster URI captured by subclass builders so the convenience
+     * `withTelemetryToKusto(database)` overload can re-use it. Each concrete
+     * builder should set this in its `create(...)` factory or constructor.
+     */
+    protected var clusterUriForTelemetry: String? = null
 
     protected abstract fun self(): T
 
@@ -161,5 +189,186 @@ abstract class BaseIngestClientBuilder<T : BaseIngestClientBuilder<T>> {
             .withMaxDataSize(maxDataSize)
             .apply { tokenCredential?.let { withTokenCredential(it) } }
             .build()
+    }
+
+    // ── Telemetry configuration ─────────────────────────────────────
+
+    /**
+     * Use a caller-supplied [OpenTelemetry] for metrics + tracing. The SDK will
+     * never close this instance — the caller owns its lifecycle. Combine with
+     * the OTel Java agent or `GlobalOpenTelemetry.get()` to plug into existing
+     * observability stacks (Prometheus, App Insights, Datadog, etc.).
+     */
+    fun withOpenTelemetry(openTelemetry: OpenTelemetry): T {
+        this.telemetryConfig = TelemetryConfig.External(openTelemetry)
+        return self()
+    }
+
+    /**
+     * Have the SDK build an internal `OpenTelemetrySdk` that exports metrics
+     * and traces directly into Azure Data Explorer using this SDK's own DM
+     * path. No external collector required. The SDK shuts the internal provider
+     * down when [com.microsoft.azure.kusto.ingest.v2.client.IngestClient.close]
+     * is called.
+     *
+     * Recommendation: use a separate cluster (or at least a separate database)
+     * for observability data so an issue with the primary ingestion target does
+     * not cascade into telemetry export.
+     */
+    @JvmOverloads
+    fun withTelemetryToKusto(
+        clusterUri: String,
+        database: String,
+        credential: TokenCredential,
+        tables: TelemetryTables = TelemetryTables.defaults(),
+        metricExportIntervalMs: Long =
+            TelemetryConfig.DEFAULT_METRIC_EXPORT_INTERVAL_MS,
+    ): T {
+        this.telemetryConfig =
+            TelemetryConfig.OwnedKusto(
+                clusterUri = clusterUri,
+                database = database,
+                credential = credential,
+                tables = tables,
+                metricExportIntervalMs = metricExportIntervalMs,
+            )
+        return self()
+    }
+
+    /**
+     * Convenience overload: re-uses the cluster URL and credential already
+     * configured on this builder, so users don't have to repeat themselves. The
+     * telemetry tables (`OTELTraces`, `OTELMetrics`) are written to the
+     * supplied [database] on the same cluster the client targets.
+     *
+     * **Caveat:** this writes telemetry into the same cluster the SDK is
+     * ingesting into. For production we recommend the full overload with a
+     * dedicated observability cluster so a primary-cluster outage doesn't
+     * silence the dashboards used to diagnose it.
+     */
+    fun withTelemetryToKusto(database: String): T {
+        val cred =
+            requireNotNull(tokenCredential) {
+                "withTelemetryToKusto(database) requires withAuthentication() to be" +
+                    " called first. Or pass an explicit credential via the full overload."
+            }
+        val clusterUri =
+            requireNotNull(this.clusterUriForTelemetry) {
+                "Builder did not capture a cluster URI; pass it explicitly via" +
+                    " withTelemetryToKusto(clusterUri, database, credential)."
+            }
+        this.telemetryConfig =
+            TelemetryConfig.OwnedKusto(
+                clusterUri = clusterUri,
+                database = database,
+                credential = cred,
+                tables = TelemetryTables.defaults(),
+                metricExportIntervalMs =
+                TelemetryConfig
+                    .DEFAULT_METRIC_EXPORT_INTERVAL_MS,
+            )
+        return self()
+    }
+
+    /**
+     * Enable the [IngestionAdvisor] which inspects a rolling window of
+     * operations and emits S1–S8 cost-optimization suggestions via SLF4J + span
+     * events + the `kusto.ingest.suggestion.count` counter. Has no effect
+     * unless telemetry is also configured (no metric/log target otherwise).
+     */
+    @JvmOverloads
+    fun withAdvisor(
+        config: IngestionAdvisorConfig = IngestionAdvisorConfig(),
+    ): T {
+        this.advisorConfig = config
+        return self()
+    }
+
+    /**
+     * Convenience overload matching the `(enabled, config)` shape used by some
+     * callers. When [enabled] is false this is a no-op; advisor is left
+     * unconfigured.
+     */
+    fun withAdvisor(enabled: Boolean, config: IngestionAdvisorConfig): T {
+        if (enabled) {
+            this.advisorConfig = config
+        }
+        return self()
+    }
+
+    /**
+     * Explicitly disable any telemetry that may have been configured earlier on
+     * this builder. The default is also disabled — this is for callers that
+     * pre-populate builders elsewhere and want to be explicit.
+     */
+    fun withTelemetryDisabled(): T {
+        this.telemetryConfig = TelemetryConfig.Disabled
+        this.advisorConfig = null
+        return self()
+    }
+
+    /**
+     * Internal: pre-resolved telemetry passed from a parent builder (used by
+     * [ManagedStreamingIngestClientBuilder] to share one [IngestTelemetry] with
+     * the inner queued + streaming clients). The receiving builder does NOT own
+     * the lifecycle.
+     */
+    internal fun withSharedTelemetry(
+        telemetry: IngestTelemetry?,
+        advisor: IngestionAdvisor? = null,
+    ): T {
+        this.prebuiltTelemetry = telemetry
+        this.prebuiltAdvisor = advisor
+        this.ownsTelemetry = false
+        // Suppress further resolution from telemetryConfig — the parent owns it.
+        this.telemetryConfig = TelemetryConfig.Disabled
+        return self()
+    }
+
+    /**
+     * Resolves the configured telemetry into an [IngestTelemetry] instance and
+     * an optional [IngestionAdvisor]. Returns the [IngestTelemetry] and a flag
+     * indicating whether this builder owns the underlying SDK lifecycle (i.e.
+     * must close it on
+     * [com.microsoft.azure.kusto.ingest.v2.client.IngestClient.close]).
+     */
+    protected data class ResolvedTelemetry(
+        val telemetry: IngestTelemetry?,
+        val advisor: IngestionAdvisor?,
+        val owns: Boolean,
+    )
+
+    protected fun resolveTelemetry(): ResolvedTelemetry {
+        // Caller passed a pre-built shared instance (managed wrapping case).
+        prebuiltTelemetry?.let {
+            // Re-use the parent advisor if shared, else build one if explicitly
+            // configured via withAdvisor() on this child (rare).
+            val advisor =
+                prebuiltAdvisor
+                    ?: advisorConfig?.let { cfg ->
+                        IngestionAdvisor(config = cfg, telemetry = it)
+                    }
+            return ResolvedTelemetry(it, advisor, owns = false)
+        }
+
+        return when (val cfg = telemetryConfig) {
+            is TelemetryConfig.Disabled -> ResolvedTelemetry(null, null, false)
+            is TelemetryConfig.External -> {
+                val tel = IngestTelemetry.create(cfg.openTelemetry)
+                val advisor =
+                    advisorConfig?.let { c ->
+                        IngestionAdvisor(config = c, telemetry = tel)
+                    }
+                ResolvedTelemetry(tel, advisor, owns = false)
+            }
+            is TelemetryConfig.OwnedKusto -> {
+                val tel = OwnedTelemetryFactory.build(cfg)
+                val advisor =
+                    advisorConfig?.let { c ->
+                        IngestionAdvisor(config = c, telemetry = tel)
+                    }
+                ResolvedTelemetry(tel, advisor, owns = true)
+            }
+        }
     }
 }

@@ -10,6 +10,10 @@ class StreamingIngestClientBuilder
 private constructor(private val clusterUrl: String) :
     BaseIngestClientBuilder<StreamingIngestClientBuilder>() {
 
+    init {
+        clusterUriForTelemetry = clusterUrl
+    }
+
     override fun self(): StreamingIngestClientBuilder = this
 
     companion object {
@@ -36,6 +40,12 @@ private constructor(private val clusterUrl: String) :
                 effectiveClientDetails,
                 this.skipSecurityChecks,
             )
-        return StreamingIngestClient(apiClient = apiClient)
+        val resolved = resolveTelemetry()
+        return StreamingIngestClient(
+            apiClient = apiClient,
+            telemetry = resolved.telemetry,
+            advisor = resolved.advisor,
+            ownsTelemetry = resolved.owns,
+        )
     }
 }

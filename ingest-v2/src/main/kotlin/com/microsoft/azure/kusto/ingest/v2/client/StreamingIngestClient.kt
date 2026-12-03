@@ -70,7 +70,14 @@ import java.util.concurrent.CompletableFuture
  *   com.microsoft.azure.kusto.ingest.v2.builders.StreamingIngestClientBuilder
  */
 class StreamingIngestClient
-internal constructor(private val apiClient: KustoBaseApiClient) : IngestClient {
+internal constructor(
+    private val apiClient: KustoBaseApiClient,
+    internal val telemetry: com.microsoft.azure.kusto.ingest.v2.telemetry.IngestTelemetry? =
+        null,
+    internal val advisor: com.microsoft.azure.kusto.ingest.v2.telemetry.IngestionAdvisor? =
+        null,
+    internal val ownsTelemetry: Boolean = false,
+) : IngestClient {
     private val logger =
         LoggerFactory.getLogger(StreamingIngestClient::class.java)
 
@@ -108,12 +115,33 @@ internal constructor(private val apiClient: KustoBaseApiClient) : IngestClient {
         source: IngestionSource,
         ingestRequestProperties: IngestRequestProperties?,
     ): ExtendedIngestResponse =
-        ingestAsyncInternal(
-            database,
-            table,
-            source,
-            ingestRequestProperties,
-        )
+        com.microsoft.azure.kusto.ingest.v2.telemetry.IngestRecorder.record(
+            telemetry = telemetry,
+            advisor = advisor,
+            spanName = "kusto.ingest",
+            kind =
+            com.microsoft.azure.kusto.ingest.v2.common.models
+                .IngestKind
+                .STREAMING,
+            database = database,
+            table = table,
+            source = source,
+        ) { _, outcome ->
+            // When nested under managed streaming the outer call already measured
+            // the source; re-measuring a consumed stream would report 0.
+            if (outcome.bytesSource < 0) {
+                outcome.bytesSource =
+                    com.microsoft.azure.kusto.ingest.v2.telemetry
+                        .IngestRecorder
+                        .safeSourceSize(source)
+            }
+            ingestAsyncInternal(
+                database,
+                table,
+                source,
+                ingestRequestProperties,
+            )
+        }
 
     /**
      * Ingests data from the specified source with the given properties. This is
@@ -133,12 +161,7 @@ internal constructor(private val apiClient: KustoBaseApiClient) : IngestClient {
         ingestRequestProperties: IngestRequestProperties?,
     ): CompletableFuture<ExtendedIngestResponse> =
         CoroutineScope(Dispatchers.IO).future {
-            ingestAsyncInternal(
-                database,
-                table,
-                source,
-                ingestRequestProperties,
-            )
+            ingestAsync(database, table, source, ingestRequestProperties)
         }
 
     /**
@@ -537,7 +560,13 @@ internal constructor(private val apiClient: KustoBaseApiClient) : IngestClient {
         return (STREAMING_MAX_REQ_BODY_SIZE * compressionFactor).toLong()
     }
 
-    override fun close() {}
+    override fun close() {
+        if (ownsTelemetry) {
+            try {
+                telemetry?.close()
+            } catch (_: Exception) {}
+        }
+    }
 }
 
 @Serializable

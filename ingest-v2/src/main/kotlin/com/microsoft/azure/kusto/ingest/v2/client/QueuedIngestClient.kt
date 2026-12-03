@@ -67,6 +67,11 @@ internal constructor(
     private val cachedConfiguration: ConfigurationCache,
     private val uploader: IUploader,
     private val shouldDisposeUploader: Boolean = false,
+    internal val telemetry: com.microsoft.azure.kusto.ingest.v2.telemetry.IngestTelemetry? =
+        null,
+    internal val advisor: com.microsoft.azure.kusto.ingest.v2.telemetry.IngestionAdvisor? =
+        null,
+    internal val ownsTelemetry: Boolean = false,
 ) : MultiIngestClient {
     private val logger = LoggerFactory.getLogger(QueuedIngestClient::class.java)
 
@@ -84,12 +89,30 @@ internal constructor(
         sources: List<BlobSource>,
         ingestRequestProperties: IngestRequestProperties?,
     ): ExtendedIngestResponse =
-        ingestAsyncInternal(
-            database,
-            table,
-            sources,
-            ingestRequestProperties,
-        )
+        com.microsoft.azure.kusto.ingest.v2.telemetry.IngestRecorder.record(
+            telemetry = telemetry,
+            advisor = advisor,
+            spanName = "kusto.ingest",
+            kind =
+            com.microsoft.azure.kusto.ingest.v2.common.models
+                .IngestKind
+                .QUEUED,
+            database = database,
+            table = table,
+            source = null,
+        ) { _, outcome ->
+            outcome.batchSize = sources.size
+            val sizes = sources.map { it.blobExactSize }
+            if (sizes.isNotEmpty() && sizes.all { it != null }) {
+                outcome.bytesSource = sizes.sumOf { it!! }
+            }
+            ingestAsyncInternal(
+                database,
+                table,
+                sources,
+                ingestRequestProperties,
+            )
+        }
 
     /**
      * Ingests data from a single source with the given properties. This is the
@@ -101,12 +124,33 @@ internal constructor(
         source: IngestionSource,
         ingestRequestProperties: IngestRequestProperties?,
     ): ExtendedIngestResponse =
-        ingestAsyncSingleInternal(
-            database,
-            table,
-            source,
-            ingestRequestProperties,
-        )
+        com.microsoft.azure.kusto.ingest.v2.telemetry.IngestRecorder.record(
+            telemetry = telemetry,
+            advisor = advisor,
+            spanName = "kusto.ingest",
+            kind =
+            com.microsoft.azure.kusto.ingest.v2.common.models
+                .IngestKind
+                .QUEUED,
+            database = database,
+            table = table,
+            source = source,
+        ) { _, outcome ->
+            // When nested under managed streaming the outer call already measured
+            // the source; re-measuring a consumed stream would report 0.
+            if (outcome.bytesSource < 0) {
+                outcome.bytesSource =
+                    com.microsoft.azure.kusto.ingest.v2.telemetry
+                        .IngestRecorder
+                        .safeSourceSize(source)
+            }
+            ingestAsyncSingleInternal(
+                database,
+                table,
+                source,
+                ingestRequestProperties,
+            )
+        }
 
     /**
      * Ingests data from multiple blob sources with the given properties. This
@@ -123,12 +167,7 @@ internal constructor(
         ingestRequestProperties: IngestRequestProperties?,
     ): CompletableFuture<ExtendedIngestResponse> =
         CoroutineScope(Dispatchers.IO).future {
-            ingestAsyncInternal(
-                database,
-                table,
-                sources,
-                ingestRequestProperties,
-            )
+            ingestAsync(database, table, sources, ingestRequestProperties)
         }
 
     /**
@@ -142,12 +181,7 @@ internal constructor(
         ingestRequestProperties: IngestRequestProperties?,
     ): CompletableFuture<ExtendedIngestResponse> =
         CoroutineScope(Dispatchers.IO).future {
-            ingestAsyncSingleInternal(
-                database,
-                table,
-                source,
-                ingestRequestProperties,
-            )
+            ingestAsync(database, table, source, ingestRequestProperties)
         }
 
     /**
@@ -331,8 +365,9 @@ internal constructor(
     ): ExtendedIngestResponse {
         when (source) {
             is BlobSource -> {
-                // Pass the source to multi-source method which will extract format
-                return ingestAsync(
+                // Pass the source to multi-source method which will extract format.
+                // Calls the internal method so the operation is recorded only once.
+                return ingestAsyncInternal(
                     database,
                     table,
                     listOf(source),
@@ -342,9 +377,17 @@ internal constructor(
             is LocalSource -> {
                 // Upload the local source to blob storage, then ingest
                 // Note: We pass the original LocalSource to preserve format information
+                val uploadStart = System.nanoTime()
                 val blobSource = uploader.uploadAsync(source)
+                com.microsoft.azure.kusto.ingest.v2.telemetry.IngestRecorder
+                    .recordUpload(
+                        telemetry,
+                        database,
+                        table,
+                        (System.nanoTime() - uploadStart) / 1_000_000.0,
+                    )
                 // Use the original source's format
-                return ingestAsync(
+                return ingestAsyncInternal(
                     database,
                     table,
                     listOf(blobSource),
@@ -393,6 +436,11 @@ internal constructor(
     override fun close() {
         if (shouldDisposeUploader) {
             uploader.close()
+        }
+        if (ownsTelemetry) {
+            try {
+                telemetry?.close()
+            } catch (_: Exception) {}
         }
     }
 
