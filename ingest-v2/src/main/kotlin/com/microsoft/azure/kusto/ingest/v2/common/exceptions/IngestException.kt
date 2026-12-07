@@ -9,10 +9,17 @@ open class IngestException(
     message: String? = null,
     cause: Throwable? = null,
     val failureCode: Int? = null,
-    val failureSubCode: String? = null,
+    failureSubCode: String? = null,
     val isPermanent: Boolean? = null,
-) : Exception(message, cause?.let { SasRedactor.redactThrowable(it) }) {
-    open val creationMessage: String? = message
+) :
+    Exception(
+        message?.let { SasRedactor.redact(it) },
+        cause?.let { SasRedactor.redactThrowable(it) },
+    ) {
+    val failureSubCode: String? = failureSubCode?.let { SasRedactor.redact(it) }
+
+    // Only redacted text is stored, as these fields are Java-serialized.
+    open val creationMessage: String? = message?.let { SasRedactor.redact(it) }
 
     override val message: String
         get() =
@@ -31,13 +38,13 @@ open class IngestException(
 }
 
 class IngestRequestException(
-    val errorCode: String? = null,
-    val errorReason: String? = null,
-    val errorMessage: String? = null,
-    val dataSource: String? = null,
-    val databaseName: String? = null,
-    val clientRequestId: String? = null,
-    val activityId: String? = null,
+    errorCode: String? = null,
+    errorReason: String? = null,
+    errorMessage: String? = null,
+    dataSource: String? = null,
+    databaseName: String? = null,
+    clientRequestId: String? = null,
+    activityId: String? = null,
     failureCode: Int? = null,
     failureSubCode: String? = null,
     isPermanent: Boolean? = true,
@@ -51,6 +58,15 @@ class IngestRequestException(
         failureSubCode.toString(),
         isPermanent,
     ) {
+    val errorCode: String? = errorCode?.let { SasRedactor.redact(it) }
+    val errorReason: String? = errorReason?.let { SasRedactor.redact(it) }
+    val errorMessage: String? = errorMessage?.let { SasRedactor.redact(it) }
+    val dataSource: String? = dataSource?.let { SasRedactor.redact(it) }
+    val databaseName: String? = databaseName?.let { SasRedactor.redact(it) }
+    val clientRequestId: String? =
+        clientRequestId?.let { SasRedactor.redact(it) }
+    val activityId: String? = activityId?.let { SasRedactor.redact(it) }
+
     override val message: String
         get() =
             SasRedactor.redact(
@@ -60,18 +76,26 @@ class IngestRequestException(
 }
 
 class IngestServiceException(
-    val errorCode: String? = null,
-    val errorReason: String? = null,
-    val errorMessage: String? = null,
-    val dataSource: String? = null,
-    val clientRequestId: String? = null,
-    val activityId: String? = null,
+    errorCode: String? = null,
+    errorReason: String? = null,
+    errorMessage: String? = null,
+    dataSource: String? = null,
+    clientRequestId: String? = null,
+    activityId: String? = null,
     failureCode: Int? = 500,
     failureSubCode: String? = null,
     isPermanent: Boolean? = null,
     message: String? = null,
     cause: Throwable? = null,
 ) : IngestException(message, cause, failureCode, failureSubCode, isPermanent) {
+    val errorCode: String? = errorCode?.let { SasRedactor.redact(it) }
+    val errorReason: String? = errorReason?.let { SasRedactor.redact(it) }
+    val errorMessage: String? = errorMessage?.let { SasRedactor.redact(it) }
+    val dataSource: String? = dataSource?.let { SasRedactor.redact(it) }
+    val clientRequestId: String? =
+        clientRequestId?.let { SasRedactor.redact(it) }
+    val activityId: String? = activityId?.let { SasRedactor.redact(it) }
+
     override val message: String
         get() =
             SasRedactor.redact(
@@ -81,15 +105,21 @@ class IngestServiceException(
 }
 
 open class IngestClientException(
-    val ingestionSourceId: String? = null,
-    val ingestionSource: String? = null,
-    val error: String? = null,
+    ingestionSourceId: String? = null,
+    ingestionSource: String? = null,
+    error: String? = null,
     failureCode: Int? = 400,
     failureSubCode: String? = null,
     isPermanent: Boolean? = null,
     message: String? = null,
     cause: Throwable? = null,
 ) : IngestException(message, cause, failureCode, failureSubCode, isPermanent) {
+    val ingestionSourceId: String? =
+        ingestionSourceId?.let { SasRedactor.redact(it) }
+    val ingestionSource: String? =
+        ingestionSource?.let { SasRedactor.redact(it) }
+    val error: String? = error?.let { SasRedactor.redact(it) }
+
     override val message: String
         get() {
             creationMessage?.let {
@@ -205,8 +235,8 @@ class MultipleIngestionMappingPropertiesException(
 }
 
 open class UploadFailedException(
-    val fileName: String? = null,
-    val blobName: String? = null,
+    fileName: String? = null,
+    blobName: String? = null,
     failureCode: Int? = null,
     failureSubCode: UploadErrorCode,
     isPermanent: Boolean? = null,
@@ -220,6 +250,9 @@ open class UploadFailedException(
         failureSubCode.toString(),
         isPermanent,
     ) {
+    val fileName: String? = fileName?.let { SasRedactor.redact(it) }
+    val blobName: String? = blobName?.let { SasRedactor.redact(it) }
+
     override val message: String
         get() =
             SasRedactor.redact(

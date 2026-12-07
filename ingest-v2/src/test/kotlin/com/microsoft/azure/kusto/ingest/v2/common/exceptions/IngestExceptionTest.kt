@@ -584,7 +584,7 @@ class IngestExceptionTest {
         assertEquals(503, exception.failureCode)
         assertEquals("sub", exception.failureSubCode)
         assertEquals(false, exception.isPermanent)
-        assertTrue(exception.errorMessage!!.contains("topsecret"))
+        assertFalse(exception.errorMessage!!.contains("topsecret"))
     }
 
     @Test
@@ -629,29 +629,40 @@ class IngestExceptionTest {
     }
 
     @Test
-    fun `serialized IngestException carries no SAS in its cause`() {
+    fun `serialized IngestException carries no SAS in its message, fields or cause`() {
         val storageError =
             IOException("PUT https://acc/c/b.csv?sv=1&sig=topsecret failed")
         val clean = IllegalStateException("clean")
+        val nested =
+            IngestServiceException(
+                errorMessage = "see https://acc/c?sp=r&sig=topsecret",
+                dataSource = "https://acc/c/b.csv?sig=topsecret",
+                message =
+                "nested https://acc/c/b.csv?sv=1&sig=topsecret",
+                cause = RuntimeException("wrap", storageError),
+            )
         val exception =
             IngestException(
-                "outer",
-                RuntimeException("wrap", storageError),
+                "outer https://acc/c/b.csv?sv=1&sig=topsecret",
+                nested,
                 failureCode = 503,
+                failureSubCode = "sig=topsecret",
                 isPermanent = false,
             )
+        assertSame(nested, exception.cause)
         assertSame(clean, IngestException("x", clean).cause)
 
-        val bytes =
-            java.io.ByteArrayOutputStream().use { buffer ->
-                java.io.ObjectOutputStream(buffer).use {
-                    it.writeObject(exception)
-                }
-                buffer.toByteArray()
-            }
-        val latin1 = String(bytes, Charsets.ISO_8859_1)
-        assertFalse(latin1.contains("topsecret"))
-        assertFalse(latin1.contains("sig=", ignoreCase = true))
+        val bytes = serialize(exception)
+        assertNoSasInBytes(bytes)
+        assertNoSasInBytes(
+            serialize(
+                com.microsoft.azure.kusto.ingest.v2.uploader.compression
+                    .CompressionException(
+                        "read https://acc/c/b.csv?sig=topsecret failed",
+                        storageError,
+                    ),
+            ),
+        )
 
         val restored =
             java.io
@@ -669,6 +680,19 @@ class IngestExceptionTest {
         assertEquals(503, restored.failureCode)
         assertEquals(false, restored.isPermanent)
         assertSame(restored.cause, restored.rawCause)
-        assertSame(storageError, exception.rawCause!!.cause)
+        assertSame(nested, exception.rawCause)
+        assertSame(storageError, nested.rawCause!!.cause)
+    }
+
+    private fun serialize(t: Throwable): ByteArray =
+        java.io.ByteArrayOutputStream().use { buffer ->
+            java.io.ObjectOutputStream(buffer).use { it.writeObject(t) }
+            buffer.toByteArray()
+        }
+
+    private fun assertNoSasInBytes(bytes: ByteArray) {
+        val text = String(bytes, Charsets.ISO_8859_1)
+        assertFalse(text.contains("topsecret"), text)
+        assertFalse(Regex("(?i)sig=(?!<redacted>)").containsMatchIn(text), text)
     }
 }

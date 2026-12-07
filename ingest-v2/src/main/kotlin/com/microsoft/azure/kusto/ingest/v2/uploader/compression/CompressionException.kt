@@ -12,6 +12,6 @@ import com.microsoft.azure.kusto.ingest.v2.common.utils.SasRedactor
  */
 class CompressionException(message: String, cause: Throwable? = null) :
     RuntimeException(
-        message,
+        SasRedactor.redact(message),
         cause?.let { SasRedactor.redactThrowable(it) },
     )
