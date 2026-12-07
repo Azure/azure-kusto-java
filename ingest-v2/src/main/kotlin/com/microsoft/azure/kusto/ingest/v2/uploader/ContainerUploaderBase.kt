@@ -213,7 +213,7 @@ abstract class ContainerUploaderBase(
                         } catch (e: IOException) {
                             logger.error(
                                 "Streaming GZIP compression failed: {}",
-                                e.message,
+                                SasRedactor.redact(e.message),
                             )
                             // Close output pipe to signal error to reader
                             try {
@@ -228,7 +228,7 @@ abstract class ContainerUploaderBase(
                         } catch (e: OutOfMemoryError) {
                             logger.error(
                                 "Streaming GZIP compression failed due to memory constraints: {}",
-                                e.message,
+                                SasRedactor.redact(e.message),
                             )
                             try {
                                 pipedOutputStream.close()
@@ -246,7 +246,7 @@ abstract class ContainerUploaderBase(
             } catch (e: IOException) {
                 logger.error(
                     "Failed to setup compression pipes: {}",
-                    e.message,
+                    SasRedactor.redact(e.message),
                 )
                 throw CompressionException(
                     "Failed to initialize streaming compression",

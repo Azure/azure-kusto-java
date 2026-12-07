@@ -104,26 +104,6 @@ internal object SasRedactor {
         return copies.getValue(throwable)
     }
 
-    private val causesInProgress =
-        ThreadLocal.withInitial {
-            Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
-        }
-
-    /**
-     * Redacts [rawCause] for an exception that overrides `cause`. Returns null
-     * when called re-entrantly for the same [owner] (a cause cycle leading back
-     * to it); the caller then exposes the raw cause to the ongoing pass only.
-     */
-    fun redactCause(owner: Throwable, rawCause: Throwable): Throwable? {
-        val inProgress = causesInProgress.get()
-        if (!inProgress.add(owner)) return null
-        try {
-            return redactThrowable(rawCause)
-        } finally {
-            inProgress.remove(owner)
-        }
-    }
-
     private fun containsSas(throwable: Throwable): Boolean {
         val description = throwable.toString()
         val message = throwable.message

@@ -11,7 +11,7 @@ open class IngestException(
     val failureCode: Int? = null,
     val failureSubCode: String? = null,
     val isPermanent: Boolean? = null,
-) : Exception(message, cause) {
+) : Exception(message, cause?.let { SasRedactor.redactThrowable(it) }) {
     open val creationMessage: String? = message
 
     override val message: String
@@ -19,27 +19,13 @@ open class IngestException(
             creationMessage?.let { SasRedactor.redact(it) }
                 ?: "Something went wrong calling Kusto client library (fallback message)."
 
+    // The superclass (and therefore Java serialization) only ever sees the
+    // redacted cause; the raw one stays in memory for internal use.
+    @Transient private val originalCause: Throwable? = cause
+
     /** The original cause, for internal classification only. Never log it. */
     internal val rawCause: Throwable?
-        get() = super.cause
-
-    @Volatile private var redactedCause: Throwable? = null
-
-    /**
-     * The cause with any SAS token removed from its chain. Causes that carry no
-     * SAS are returned as the same instance.
-     */
-    override val cause: Throwable?
-        get() {
-            val raw = super.cause ?: return null
-            redactedCause?.let {
-                return it
-            }
-            // null means we are inside our own redaction pass (cycle)
-            val redacted = SasRedactor.redactCause(this, raw) ?: return raw
-            redactedCause = redacted
-            return redacted
-        }
+        get() = originalCause ?: cause
 
     override fun toString(): String = message
 }

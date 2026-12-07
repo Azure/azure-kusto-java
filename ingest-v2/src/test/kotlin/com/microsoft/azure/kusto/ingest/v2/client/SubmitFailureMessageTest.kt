@@ -58,40 +58,88 @@ class SubmitFailureMessageTest {
         assertEquals("N/A", operationIdRegex.find(message)?.groupValues?.get(1))
     }
 
-    @Test
-    fun `undecodable failure body does not leak SAS through message or cause`(): Unit = runBlocking {
-        val sasUrl =
-            "https://acc.blob.core.windows.net/c/b.csv?sv=1&sp=r&sig=topsecret"
+    private val sasUrl =
+        "https://acc.blob.core.windows.net/c/b.csv?sv=1&sp=r&sig=topsecret"
+
+    private fun handle(
+        status: HttpStatusCode,
+        body: suspend () -> IngestResponse,
+    ): IngestException {
         val ktorResponse = mockk<io.ktor.client.statement.HttpResponse>()
-        every { ktorResponse.status } returns HttpStatusCode.BadRequest
+        every { ktorResponse.status } returns status
         every { ktorResponse.headers } returns Headers.Empty
         val provider = mockk<BodyProvider<IngestResponse>>()
-        coEvery { provider.body(any()) } throws
-            IllegalStateException("Unexpected JSON: {\"path\":\"$sasUrl\"}")
+        coEvery { provider.body(any()) } coAnswers { body() }
         val client =
             QueuedIngestClient(
                 mockk(relaxed = true),
                 mockk(relaxed = true),
                 mockk(relaxed = true),
             )
-
-        val ex =
-            assertThrows<IngestException> {
-                runBlocking {
-                    client.handleIngestResponse(
-                        HttpResponse(ktorResponse, provider),
-                        "db",
-                        "tbl",
-                    )
-                }
+        return assertThrows<IngestException> {
+            runBlocking {
+                client.handleIngestResponse(
+                    HttpResponse(ktorResponse, provider),
+                    "db",
+                    "tbl",
+                )
             }
+        }
+    }
 
+    private fun assertNoSas(ex: Throwable) {
         val out = StringWriter()
         ex.printStackTrace(PrintWriter(out))
         assertFalse(out.toString().contains("topsecret"), out.toString())
-        assertEquals("400", statusRegex.find(ex.message)?.groupValues?.get(1))
+    }
+
+    @Test
+    fun `undecodable failure body reports unknown operation id without SAS`() {
+        val ex =
+            handle(HttpStatusCode.ServiceUnavailable) {
+                throw IllegalStateException(
+                    "Unexpected JSON: {\"path\":\"$sasUrl\"}",
+                )
+            }
+
+        assertNoSas(ex)
+        assertEquals("503", statusRegex.find(ex.message)?.groupValues?.get(1))
+        assertEquals(
+            "unknown",
+            operationIdRegex.find(ex.message)?.groupValues?.get(1),
+        )
+        assertTrue(
+            ex.cause
+                .toString()
+                .startsWith("java.lang.IllegalStateException: "),
+        )
+    }
+
+    @Test
+    fun `decoded failure body without operation id reports N-A`() {
+        val ex = handle(HttpStatusCode.TooManyRequests) { IngestResponse(null) }
+
+        assertEquals("429", statusRegex.find(ex.message)?.groupValues?.get(1))
         assertEquals(
             "N/A",
+            operationIdRegex.find(ex.message)?.groupValues?.get(1),
+        )
+    }
+
+    @Test
+    fun `undecodable success body is wrapped with outcome unknown and no SAS`() {
+        val ex =
+            handle(HttpStatusCode.OK) {
+                throw IllegalStateException(
+                    "Unexpected JSON: {\"path\":\"$sasUrl\"}",
+                )
+            }
+
+        assertNoSas(ex)
+        assertEquals(200, ex.failureCode)
+        assertEquals("200", statusRegex.find(ex.message)?.groupValues?.get(1))
+        assertEquals(
+            "unknown",
             operationIdRegex.find(ex.message)?.groupValues?.get(1),
         )
         assertTrue(

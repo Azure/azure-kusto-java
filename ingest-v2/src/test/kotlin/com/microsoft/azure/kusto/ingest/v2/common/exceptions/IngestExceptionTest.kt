@@ -627,4 +627,48 @@ class IngestExceptionTest {
                 .contains("topsecret"),
         )
     }
+
+    @Test
+    fun `serialized IngestException carries no SAS in its cause`() {
+        val storageError =
+            IOException("PUT https://acc/c/b.csv?sv=1&sig=topsecret failed")
+        val clean = IllegalStateException("clean")
+        val exception =
+            IngestException(
+                "outer",
+                RuntimeException("wrap", storageError),
+                failureCode = 503,
+                isPermanent = false,
+            )
+        assertSame(clean, IngestException("x", clean).cause)
+
+        val bytes =
+            java.io.ByteArrayOutputStream().use { buffer ->
+                java.io.ObjectOutputStream(buffer).use {
+                    it.writeObject(exception)
+                }
+                buffer.toByteArray()
+            }
+        val latin1 = String(bytes, Charsets.ISO_8859_1)
+        assertFalse(latin1.contains("topsecret"))
+        assertFalse(latin1.contains("sig=", ignoreCase = true))
+
+        val restored =
+            java.io
+                .ObjectInputStream(java.io.ByteArrayInputStream(bytes))
+                .use { it.readObject() as IngestException }
+        val out = java.io.StringWriter()
+        restored.printStackTrace(java.io.PrintWriter(out))
+        assertFalse(out.toString().contains("topsecret"), out.toString())
+        assertTrue(
+            out.toString()
+                .contains(
+                    "java.io.IOException: PUT https://acc/c/b.csv?<redacted>",
+                ),
+        )
+        assertEquals(503, restored.failureCode)
+        assertEquals(false, restored.isPermanent)
+        assertSame(restored.cause, restored.rawCause)
+        assertSame(storageError, exception.rawCause!!.cause)
+    }
 }

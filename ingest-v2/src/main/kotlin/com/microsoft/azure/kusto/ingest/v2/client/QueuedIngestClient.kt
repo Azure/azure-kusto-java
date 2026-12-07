@@ -27,6 +27,7 @@ import com.microsoft.azure.kusto.ingest.v2.source.IngestionSource
 import com.microsoft.azure.kusto.ingest.v2.source.LocalSource
 import com.microsoft.azure.kusto.ingest.v2.uploader.IUploader
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -411,8 +412,29 @@ internal constructor(
         table: String,
     ): T {
         if (response.success) {
-            val ingestResponseBody = response.body()
-            return ingestResponseBody
+            try {
+                return response.body()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // The request may have been accepted, so the outcome is
+                // unknown. The decode error may quote the body; it is only
+                // kept as a (redacted) cause.
+                val message =
+                    buildUnreadableSuccessResponseMessage(
+                        database = database,
+                        table = table,
+                        status = response.status,
+                        error = e,
+                    )
+                logger.error(message)
+                throw IngestException(
+                    message = message,
+                    cause = e,
+                    failureCode = response.status,
+                    isPermanent = true,
+                )
+            }
         } else {
             if (response.status == HttpStatusCode.NotFound.value) {
                 val message =
@@ -433,12 +455,18 @@ internal constructor(
             val nonSuccessResponseBody: Any? =
                 try {
                     response.body()
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     bodyDecodeError = e
                     "<unreadable: ${e.javaClass.simpleName}>"
                 }
+            // An unreadable body means we can't tell whether an operation was
+            // created, so it must not be reported as N/A (= none created).
             val ingestResponseOperationId =
-                if (nonSuccessResponseBody is IngestResponse) {
+                if (bodyDecodeError != null) {
+                    UNKNOWN_OPERATION_ID
+                } else if (nonSuccessResponseBody is IngestResponse) {
                     if (
                         (nonSuccessResponseBody as IngestResponse)
                             .ingestionOperationId != null
@@ -732,6 +760,22 @@ internal constructor(
  * keep `Status: <code>` and end with `OperationId <id>`, since callers parse
  * them; the response body is redacted as it may echo blob URLs with SAS tokens.
  */
+/**
+ * Operation id reported when the service response could not be read, so it is
+ * unknown whether an operation was created ("N/A" means none was created).
+ */
+internal const val UNKNOWN_OPERATION_ID = "unknown"
+
+internal fun buildUnreadableSuccessResponseMessage(
+    database: String,
+    table: String,
+    status: Int,
+    error: Throwable,
+): String =
+    "Queued ingestion to $database.$table returned an unreadable response " +
+        "(${error.javaClass.simpleName}); the ingestion outcome is unknown. " +
+        "Status: $status. OperationId $UNKNOWN_OPERATION_ID"
+
 internal fun buildSubmitFailureMessage(
     database: String,
     table: String,
