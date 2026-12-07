@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 package com.microsoft.azure.kusto.ingest.v2.common.exceptions
 
+import com.microsoft.azure.kusto.ingest.v2.common.utils.SasRedactor
 import com.microsoft.azure.kusto.ingest.v2.uploader.models.UploadErrorCode
 
 open class IngestException(
@@ -15,8 +16,30 @@ open class IngestException(
 
     override val message: String
         get() =
-            creationMessage
+            creationMessage?.let { SasRedactor.redact(it) }
                 ?: "Something went wrong calling Kusto client library (fallback message)."
+
+    /** The original cause, for internal classification only. Never log it. */
+    internal val rawCause: Throwable?
+        get() = super.cause
+
+    @Volatile private var redactedCause: Throwable? = null
+
+    /**
+     * The cause with any SAS token removed from its chain. Causes that carry no
+     * SAS are returned as the same instance.
+     */
+    override val cause: Throwable?
+        get() {
+            val raw = super.cause ?: return null
+            redactedCause?.let {
+                return it
+            }
+            // null means we are inside our own redaction pass (cycle)
+            val redacted = SasRedactor.redactCause(this, raw) ?: return raw
+            redactedCause = redacted
+            return redacted
+        }
 
     override fun toString(): String = message
 }
@@ -44,8 +67,10 @@ class IngestRequestException(
     ) {
     override val message: String
         get() =
-            creationMessage
-                ?: "${errorReason ?: ""} (${errorCode ?: ""}): ${errorMessage ?: ""}. This normally represents a permanent error, and retrying is unlikely to help."
+            SasRedactor.redact(
+                creationMessage
+                    ?: "${errorReason ?: ""} (${errorCode ?: ""}): ${errorMessage ?: ""}. This normally represents a permanent error, and retrying is unlikely to help.",
+            )
 }
 
 class IngestServiceException(
@@ -63,8 +88,10 @@ class IngestServiceException(
 ) : IngestException(message, cause, failureCode, failureSubCode, isPermanent) {
     override val message: String
         get() =
-            creationMessage
-                ?: "${errorReason ?: ""} (${errorCode ?: ""}): ${errorMessage ?: ""}. This normally represents a temporary error, and retrying after some backoff period might help."
+            SasRedactor.redact(
+                creationMessage
+                    ?: "${errorReason ?: ""} (${errorCode ?: ""}): ${errorMessage ?: ""}. This normally represents a temporary error, and retrying after some backoff period might help.",
+            )
 }
 
 open class IngestClientException(
@@ -80,24 +107,28 @@ open class IngestClientException(
     override val message: String
         get() {
             creationMessage?.let {
-                return it
+                return SasRedactor.redact(it)
             }
             // Fallback message with all fields
-            return buildString {
-                append("IngestClientException occurred")
-                if (!ingestionSourceId.isNullOrBlank()) {
-                    append(" [ID: $ingestionSourceId]")
-                }
-                if (!ingestionSource.isNullOrBlank()) {
-                    append(" for source: '$ingestionSource'")
-                }
-                if (!error.isNullOrBlank()) append(". Error: '$error'")
-                if (failureCode != null) append(" (Failure code: $failureCode")
-                if (!failureSubCode.isNullOrBlank()) {
-                    append(", Sub-code: $failureSubCode")
-                }
-                if (failureCode != null) append(")")
-            }
+            return SasRedactor.redact(
+                buildString {
+                    append("IngestClientException occurred")
+                    if (!ingestionSourceId.isNullOrBlank()) {
+                        append(" [ID: $ingestionSourceId]")
+                    }
+                    if (!ingestionSource.isNullOrBlank()) {
+                        append(" for source: '$ingestionSource'")
+                    }
+                    if (!error.isNullOrBlank()) append(". Error: '$error'")
+                    if (failureCode != null) {
+                        append(" (Failure code: $failureCode")
+                    }
+                    if (!failureSubCode.isNullOrBlank()) {
+                        append(", Sub-code: $failureSubCode")
+                    }
+                    if (failureCode != null) append(")")
+                },
+            )
         }
 }
 
@@ -125,8 +156,10 @@ class IngestSizeLimitExceededException(
     ) {
     override val message: String
         get() =
-            creationMessage
-                ?: "Size too large to ingest: Source: '${ingestionSource ?: ""}' size in bytes is '$size' which exceeds the maximal size of '$maxNumberOfBlobs'"
+            SasRedactor.redact(
+                creationMessage
+                    ?: "Size too large to ingest: Source: '${ingestionSource ?: ""}' size in bytes is '$size' which exceeds the maximal size of '$maxNumberOfBlobs'",
+            )
 }
 
 class InvalidIngestionMappingException(
@@ -151,8 +184,10 @@ class InvalidIngestionMappingException(
     ) {
     override val message: String
         get() =
-            creationMessage
-                ?: "Ingestion mapping is invalid: ${super.message}"
+            SasRedactor.redact(
+                creationMessage
+                    ?: "Ingestion mapping is invalid: ${super.message}",
+            )
 }
 
 class MultipleIngestionMappingPropertiesException(
@@ -177,8 +212,10 @@ class MultipleIngestionMappingPropertiesException(
     ) {
     override val message: String
         get() =
-            creationMessage
-                ?: "At most one property of type ingestion mapping or ingestion mapping reference must be present."
+            SasRedactor.redact(
+                creationMessage
+                    ?: "At most one property of type ingestion mapping or ingestion mapping reference must be present.",
+            )
 }
 
 open class UploadFailedException(
@@ -199,8 +236,10 @@ open class UploadFailedException(
     ) {
     override val message: String
         get() =
-            creationMessage
-                ?: "An error occurred while attempting to upload file `$fileName` to blob `$blobName`."
+            SasRedactor.redact(
+                creationMessage
+                    ?: "An error occurred while attempting to upload file `$fileName` to blob `$blobName`.",
+            )
 }
 
 class NoAvailableIngestContainersException(
@@ -222,7 +261,10 @@ class NoAvailableIngestContainersException(
         cause,
     ) {
     override val message: String
-        get() = creationMessage ?: "No available containers for upload."
+        get() =
+            SasRedactor.redact(
+                creationMessage ?: "No available containers for upload.",
+            )
 }
 
 class InvalidUploadStreamException(
@@ -245,8 +287,10 @@ class InvalidUploadStreamException(
     ) {
     override val message: String
         get() =
-            creationMessage
-                ?: "The stream provided for upload is invalid - $failureSubCode."
+            SasRedactor.redact(
+                creationMessage
+                    ?: "The stream provided for upload is invalid - $failureSubCode.",
+            )
 }
 
 class UploadSizeLimitExceededException(
@@ -271,6 +315,8 @@ class UploadSizeLimitExceededException(
     ) {
     override val message: String
         get() =
-            creationMessage
-                ?: "The file `$fileName` is too large to upload. Size: $size bytes, Max size: $maxSize bytes."
+            SasRedactor.redact(
+                creationMessage
+                    ?: "The file `$fileName` is too large to upload. Size: $size bytes, Max size: $maxSize bytes.",
+            )
 }

@@ -466,7 +466,11 @@ abstract class ContainerUploaderBase(
                                         e.message
                                             ?: "Upload failed",
                                     ),
-                                    exception = e,
+                                    exception =
+                                    SasRedactor
+                                        .redactThrowable(
+                                            e,
+                                        ) as Exception,
                                     isPermanent =
                                     e is IngestException &&
                                         e.isPermanent ==

@@ -4,9 +4,13 @@ package com.microsoft.azure.kusto.ingest.v2.common.utils
 
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotSame
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.io.IOException
+import java.io.PrintWriter
+import java.io.StringWriter
 
 class SasRedactorTest {
 
@@ -72,5 +76,118 @@ class SasRedactorTest {
             redacted.cause.toString().startsWith("java.io.IOException: "),
         )
         assertEquals(original.stackTrace.toList(), redacted.stackTrace.toList())
+    }
+
+    @Test
+    fun `redacts json-escaped equals, escaped slashes and uppercase SIG`() {
+        val result =
+            SasRedactor.redact(
+                "a sig\\u003dsecret1 b sig\\u003Dsecret2 c SIG=secret3 " +
+                    "d sig=sec\\/ret4\\u002b\\u0026sv=1",
+            )
+
+        assertFalse(result.contains("secret"), result)
+        assertFalse(result.contains("ret4"), result)
+        assertEquals(
+            "a sig\\u003d<redacted> b sig\\u003D<redacted> c SIG=<redacted> " +
+                "d sig=<redacted>\\u0026sv=1",
+            result,
+        )
+    }
+
+    @Test
+    fun `redacts query of urls with json-escaped slashes and query start`() {
+        val result =
+            SasRedactor.redact(
+                "{\"path\":\"https:\\/\\/acct.blob.core.windows.net\\/c?sv=1\\u0026sig\\u003dabc\"," +
+                    "\"other\":\"https:\\/\\/acct.blob.core.windows.net\\/d\\u003fsv=1\\u0026sp=r\"}",
+            )
+
+        assertFalse(result.contains("abc"), result)
+        assertFalse(result.contains("sp=r"), result)
+        assertEquals(
+            "{\"path\":\"https:\\/\\/acct.blob.core.windows.net\\/c?<redacted>\"," +
+                "\"other\":\"https:\\/\\/acct.blob.core.windows.net\\/d?<redacted>\"}",
+            result,
+        )
+    }
+
+    @Test
+    fun `redaction is idempotent`() {
+        val once = SasRedactor.redact("https://acc/c/b?$sas and sig=x")
+        assertEquals(once, SasRedactor.redact(once))
+    }
+
+    @Test
+    fun `clean throwable graph is returned as the same instance`() {
+        val cause = IOException("plain")
+        val original = RuntimeException("wrapper", cause)
+        original.addSuppressed(IllegalStateException("also plain"))
+
+        assertSame(original, SasRedactor.redactThrowable(original))
+    }
+
+    @Test
+    fun `only the dirty part of a chain is replaced, recursively`() {
+        val deep = IOException("PUT https://acc/c/b?$sas failed")
+        val cleanLeaf = IllegalStateException("clean leaf")
+        val middle = IllegalArgumentException("middle", deep)
+        val top = RuntimeException("top", middle)
+        val sibling = RuntimeException("sibling", cleanLeaf)
+        top.addSuppressed(sibling)
+        middle.addSuppressed(IOException("suppressed sig=hidden"))
+
+        val redacted = SasRedactor.redactThrowable(top)
+
+        assertNotSame(top, redacted)
+        assertTrue(
+            redacted
+                .toString()
+                .startsWith("java.lang.RuntimeException: top"),
+        )
+        val redactedMiddle = redacted.cause!!
+        assertTrue(
+            redactedMiddle
+                .toString()
+                .startsWith(
+                    "java.lang.IllegalArgumentException: middle",
+                ),
+        )
+        assertTrue(
+            redactedMiddle.cause
+                .toString()
+                .startsWith("java.io.IOException: "),
+        )
+        assertEquals(
+            deep.stackTrace.toList(),
+            redactedMiddle.cause!!.stackTrace.toList(),
+        )
+        assertSame(sibling, redacted.suppressed.single())
+        assertSame(cleanLeaf, sibling.cause)
+        assertNoSas(redacted)
+    }
+
+    @Test
+    fun `handles cycles without losing redaction`() {
+        val a = RuntimeException("a")
+        val b = IOException("b https://acc/c?$sas")
+        a.initCause(b)
+        b.initCause(a)
+
+        val redacted = SasRedactor.redactThrowable(a)
+
+        assertNoSas(redacted)
+        assertSame(redacted, redacted.cause!!.cause)
+    }
+
+    private fun assertNoSas(t: Throwable) {
+        val out = StringWriter()
+        t.printStackTrace(PrintWriter(out))
+        assertFalse(
+            Regex("(?i)sig=(?!<redacted>)").containsMatchIn(out.toString()),
+            out.toString(),
+        )
+        assertFalse(out.toString().contains("AbC"), out.toString())
+        assertFalse(out.toString().contains("hidden"), out.toString())
     }
 }

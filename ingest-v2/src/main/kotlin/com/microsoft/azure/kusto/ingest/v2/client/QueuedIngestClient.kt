@@ -427,7 +427,16 @@ internal constructor(
                     isPermanent = false,
                 )
             }
-            val nonSuccessResponseBody: T = response.body()
+            // Decoding can fail with a message that quotes the raw body, so
+            // keep the original only as a (redacted) cause.
+            var bodyDecodeError: Exception? = null
+            val nonSuccessResponseBody: Any? =
+                try {
+                    response.body()
+                } catch (e: Exception) {
+                    bodyDecodeError = e
+                    "<unreadable: ${e.javaClass.simpleName}>"
+                }
             val ingestResponseOperationId =
                 if (nonSuccessResponseBody is IngestResponse) {
                     if (
@@ -458,7 +467,7 @@ internal constructor(
             )
             throw IngestException(
                 message = errorMessage,
-                cause = RuntimeException(errorMessage),
+                cause = bodyDecodeError ?: RuntimeException(errorMessage),
                 isPermanent = true,
             )
         }

@@ -537,4 +537,94 @@ class IngestExceptionTest {
             )
         assertTrue(exception.isPermanent == true)
     }
+
+    // ==================== SAS redaction ====================
+
+    @Test
+    fun `IngestException exposes a SAS-free cause chain and keeps its fields`() {
+        val sasUrl =
+            "https://acc.blob.core.windows.net/c/b.csv?sv=1&sp=rw&sig=topsecret%3D"
+        val storageError = IOException("PUT $sasUrl failed")
+        val decodeError =
+            IllegalStateException(
+                "Unexpected JSON: {\"path\":\"$sasUrl\"}",
+                storageError,
+            )
+        val exception =
+            IngestServiceException(
+                errorMessage = "see $sasUrl",
+                failureCode = 503,
+                failureSubCode = "sub",
+                isPermanent = false,
+                cause = decodeError,
+            )
+
+        val out = java.io.StringWriter()
+        exception.printStackTrace(java.io.PrintWriter(out))
+        val printed = out.toString()
+
+        assertFalse(printed.contains("topsecret"), printed)
+        assertFalse(printed.contains("sig=", ignoreCase = true), printed)
+        assertTrue(
+            printed.contains(
+                "java.lang.IllegalStateException: Unexpected JSON",
+            ),
+        )
+        assertTrue(
+            printed.contains(
+                "java.io.IOException: PUT https://acc.blob.core.windows.net/c/b.csv?<redacted>",
+            ),
+        )
+        assertEquals(
+            decodeError.stackTrace.toList(),
+            exception.cause!!.stackTrace.toList(),
+        )
+        assertSame(exception.cause, exception.cause)
+        assertSame(decodeError, exception.rawCause)
+        assertEquals(503, exception.failureCode)
+        assertEquals("sub", exception.failureSubCode)
+        assertEquals(false, exception.isPermanent)
+        assertTrue(exception.errorMessage!!.contains("topsecret"))
+    }
+
+    @Test
+    fun `nested IngestException keeps its type when its cause is redacted`() {
+        val inner =
+            UploadFailedException(
+                failureSubCode = UploadErrorCode.UPLOAD_FAILED,
+                isPermanent = true,
+                message = "upload failed",
+                cause = IOException("https://acc/c/b?sig=topsecret"),
+            )
+        val outer = IngestException("outer", inner)
+
+        assertSame(inner, outer.cause)
+        assertFalse(inner.cause.toString().contains("topsecret"))
+        assertTrue(inner.cause.toString().startsWith("java.io.IOException: "))
+    }
+
+    @Test
+    fun `IngestException cause cycle is redacted without recursion`() {
+        val loop = RuntimeException("loop https://acc/c?sig=topsecret")
+        val exception = IngestException("outer", loop)
+        loop.initCause(exception)
+
+        val cause = exception.cause!!
+        assertFalse(cause.toString().contains("topsecret"))
+        assertFalse(cause.cause.toString().contains("topsecret"))
+    }
+
+    @Test
+    fun `IngestException message never carries a SAS`() {
+        val exception =
+            IngestClientException(
+                ingestionSource = "https://acc/c/b?sv=1&sig=topsecret",
+            )
+        assertFalse(exception.message.contains("topsecret"), exception.message)
+        assertFalse(
+            IngestException("x https://acc/c?sig=topsecret")
+                .toString()
+                .contains("topsecret"),
+        )
+    }
 }
