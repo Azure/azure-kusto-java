@@ -19,6 +19,7 @@ import com.microsoft.azure.kusto.ingest.v2.UPLOAD_MAX_SINGLE_SIZE_BYTES
 import com.microsoft.azure.kusto.ingest.v2.common.ConfigurationCache
 import com.microsoft.azure.kusto.ingest.v2.common.IngestRetryPolicy
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
+import com.microsoft.azure.kusto.ingest.v2.common.utils.SasRedactor
 import com.microsoft.azure.kusto.ingest.v2.source.BlobSource
 import com.microsoft.azure.kusto.ingest.v2.source.CompressionType
 import com.microsoft.azure.kusto.ingest.v2.source.LocalSource
@@ -345,7 +346,7 @@ abstract class ContainerUploaderBase(
                     "Upload attempt {} failed to container index {}: {}",
                     retryNumber + 1u,
                     containerIndex,
-                    e.message,
+                    SasRedactor.redact(e.message),
                 )
 
                 // Don't retry on permanent errors
@@ -353,7 +354,7 @@ abstract class ContainerUploaderBase(
                     logger.error(
                         "Permanent error on attempt {}: {}",
                         retryNumber + 1u,
-                        e.message,
+                        SasRedactor.redact(e.message),
                     )
                     throw e
                 }
@@ -461,8 +462,10 @@ abstract class ContainerUploaderBase(
                                     completedAt = completedAt,
                                     errorCode = errorCode,
                                     errorMessage =
-                                    e.message
-                                        ?: "Upload failed",
+                                    SasRedactor.redact(
+                                        e.message
+                                            ?: "Upload failed",
+                                    ),
                                     exception = e,
                                     isPermanent =
                                     e is IngestException &&
