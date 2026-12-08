@@ -100,7 +100,6 @@ class IngestTelemetryTest {
         telemetry.ingestCount.add(1, attrs)
         telemetry.ingestDuration.record(150.0, attrs)
         telemetry.bytesSent.add(1024, attrs)
-        telemetry.errorCount.add(1, attrs)
 
         val metrics = metricReader.collectAllMetrics()
         assertTrue(metrics.isNotEmpty())
@@ -108,7 +107,6 @@ class IngestTelemetryTest {
         assertTrue("kusto.ingest.count" in metricNames)
         assertTrue("kusto.ingest.duration" in metricNames)
         assertTrue("kusto.ingest.bytes.sent" in metricNames)
-        assertTrue("kusto.ingest.errors" in metricNames)
     }
 
     @Test

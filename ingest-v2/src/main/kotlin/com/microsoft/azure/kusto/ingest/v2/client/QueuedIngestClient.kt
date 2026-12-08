@@ -24,6 +24,9 @@ import com.microsoft.azure.kusto.ingest.v2.models.StatusResponse
 import com.microsoft.azure.kusto.ingest.v2.source.BlobSource
 import com.microsoft.azure.kusto.ingest.v2.source.IngestionSource
 import com.microsoft.azure.kusto.ingest.v2.source.LocalSource
+import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestFailureStage
+import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestRecorder
+import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestTelemetryAttributes
 import com.microsoft.azure.kusto.ingest.v2.uploader.IUploader
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CoroutineScope
@@ -100,6 +103,9 @@ internal constructor(
             database = database,
             table = table,
             source = null,
+            // A source list cannot supply the recorder's single-source metadata.
+            submissionShape = IngestTelemetryAttributes.SHAPE_MULTI,
+            sourceType = IngestTelemetryAttributes.SOURCE_BLOB,
         ) { _, outcome ->
             outcome.batchSize = sources.size
             val sizes = sources.map { it.blobExactSize }
@@ -253,89 +259,101 @@ internal constructor(
         sources: List<BlobSource>,
         ingestRequestProperties: IngestRequestProperties?,
     ): ExtendedIngestResponse {
-        // Validate sources list is not empty
-        require(sources.isNotEmpty()) { "sources list cannot be empty" }
-        val maxBlobsPerBatch = getMaxSourcesPerMultiIngest()
-        // Check if sources count exceeds the limit
-        if (sources.size > maxBlobsPerBatch) {
-            throw IngestSizeLimitExceededException(
-                size = sources.size.toLong(),
-                maxNumberOfBlobs = maxBlobsPerBatch,
-                message =
-                "Ingestion sources count(${sources.size}) is larger than the limit allowed ($maxBlobsPerBatch)",
-                isPermanent = true,
-            )
-        }
-
-        // Check that all blobs have the same format
-        val differentFormatBlob =
-            sources.map { source -> source.format }.toSet()
-        if (differentFormatBlob.size > 1) {
-            logger.error(
-                "All blobs in the request must have the same format.Received formats [{}]",
-                differentFormatBlob.joinToString(", "),
-            )
-            throw IngestClientException(
-                message =
-                "All blobs in the request must have the same format. Received formats: $differentFormatBlob",
-            )
-        }
-
-        // Check for duplicate blob URLs
-        val duplicates =
-            sources.groupBy { sanitizeBlobUrl(it.blobPath) }
-                .filter { it.value.size > 1 }
-
-        if (duplicates.isNotEmpty()) {
-            val duplicateInfo =
-                duplicates.entries.joinToString(", ") { (url, blobs) ->
-                    val sourceIds =
-                        blobs.joinToString(", ") {
-                            it.sourceId.toString()
-                        }
-                    "{Url: $url, Source Ids: [$sourceIds]}"
+        val ingestRequest =
+            IngestRecorder.recordStage(IngestFailureStage.VALIDATION) {
+                // Validate sources list is not empty
+                require(sources.isNotEmpty()) {
+                    "sources list cannot be empty"
                 }
-            throw IngestClientException(
-                message =
-                "Duplicate blob sources detected in the request: [$duplicateInfo]",
-            )
-        }
+                val maxBlobsPerBatch = getMaxSourcesPerMultiIngest()
+                // Check if sources count exceeds the limit
+                if (sources.size > maxBlobsPerBatch) {
+                    throw IngestSizeLimitExceededException(
+                        size = sources.size.toLong(),
+                        maxNumberOfBlobs = maxBlobsPerBatch,
+                        message =
+                        "Ingestion sources count(${sources.size}) is larger than the limit allowed ($maxBlobsPerBatch)",
+                        isPermanent = true,
+                    )
+                }
 
-        // Create blob objects for the request
-        val blobs =
-            sources.map {
-                Blob(
-                    it.blobPath,
-                    sourceId = it.sourceId.toString(),
-                    rawSize = it.blobExactSize,
+                // Check that all blobs have the same format
+                val differentFormatBlob =
+                    sources.map { source -> source.format }.toSet()
+                if (differentFormatBlob.size > 1) {
+                    logger.error(
+                        "All blobs in the request must have the same format.Received formats [{}]",
+                        differentFormatBlob.joinToString(", "),
+                    )
+                    throw IngestClientException(
+                        message =
+                        "All blobs in the request must have the same format. Received formats: $differentFormatBlob",
+                    )
+                }
+
+                // Check for duplicate blob URLs
+                val duplicates =
+                    sources.groupBy { sanitizeBlobUrl(it.blobPath) }
+                        .filter { it.value.size > 1 }
+
+                if (duplicates.isNotEmpty()) {
+                    val duplicateInfo =
+                        duplicates.entries.joinToString(", ") {
+                                (url, blobs) ->
+                            val sourceIds =
+                                blobs.joinToString(", ") {
+                                    it.sourceId.toString()
+                                }
+                            "{Url: $url, Source Ids: [$sourceIds]}"
+                        }
+                    throw IngestClientException(
+                        message =
+                        "Duplicate blob sources detected in the request: [$duplicateInfo]",
+                    )
+                }
+
+                // Create blob objects for the request
+                val blobs =
+                    sources.map {
+                        Blob(
+                            it.blobPath,
+                            sourceId = it.sourceId.toString(),
+                            rawSize = it.blobExactSize,
+                        )
+                    }
+
+                // Extract format from the first source (all sources have same format as
+                // validated above)
+                val effectiveProperties =
+                    ingestRequestProperties?.withFormatFromSource(
+                        sources.first(),
+                    )
+                        ?: IngestRequestPropertiesBuilder.create()
+                            .build()
+                            .withFormatFromSource(
+                                sources.first(),
+                            )
+
+                IngestRequest(
+                    timestamp = OffsetDateTime.now(Clock.systemUTC()),
+                    blobs = blobs,
+                    properties = effectiveProperties,
                 )
             }
-
-        // Extract format from the first source (all sources have same format as validated above)
-        val effectiveProperties =
-            ingestRequestProperties?.withFormatFromSource(sources.first())
-                ?: IngestRequestPropertiesBuilder.create()
-                    .build()
-                    .withFormatFromSource(sources.first())
-
-        val ingestRequest =
-            IngestRequest(
-                timestamp = OffsetDateTime.now(Clock.systemUTC()),
-                blobs = blobs,
-                properties = effectiveProperties,
-            )
-        val response: HttpResponse<IngestResponse> =
-            this.apiClient.api.postQueuedIngest(
-                database = database,
-                table = table,
-                ingestRequest = ingestRequest,
-            )
         val ingestResponse =
-            handleIngestResponse(
-                response = response,
-                database = database,
-                table = table,
-            )
+            IngestRecorder.recordStage(IngestFailureStage.QUEUED_SUBMIT) {
+                val response: HttpResponse<IngestResponse> =
+                    this.apiClient.api.postQueuedIngest(
+                        database = database,
+                        table = table,
+                        ingestRequest = ingestRequest,
+                    )
+                handleIngestResponse(
+                    response = response,
+                    database = database,
+                    table = table,
+                )
+            }
         return ExtendedIngestResponse(ingestResponse, IngestKind.QUEUED)
     }
 
@@ -378,7 +396,12 @@ internal constructor(
                 // Upload the local source to blob storage, then ingest
                 // Note: We pass the original LocalSource to preserve format information
                 val uploadStart = System.nanoTime()
-                val blobSource = uploader.uploadAsync(source)
+                val blobSource =
+                    IngestRecorder.recordStage(
+                        IngestFailureStage.PREPARE_UPLOAD,
+                    ) {
+                        uploader.uploadAsync(source)
+                    }
                 com.microsoft.azure.kusto.ingest.v2.telemetry.IngestRecorder
                     .recordUpload(
                         telemetry,
@@ -395,10 +418,12 @@ internal constructor(
                 )
             }
             else -> {
-                throw IngestClientException(
-                    message =
-                    "Unsupported ingestion source type: ${source::class.simpleName}",
-                )
+                IngestRecorder.recordStage(IngestFailureStage.VALIDATION) {
+                    throw IngestClientException(
+                        message =
+                        "Unsupported ingestion source type: ${source::class.simpleName}",
+                    )
+                }
             }
         }
     }
@@ -461,6 +486,8 @@ internal constructor(
             val ingestResponseBody = response.body()
             return ingestResponseBody
         } else {
+            // Preserve status for metrics even if decoding fails; error handling stays unchanged.
+            IngestRecorder.recordHttpFailure(response.status)
             if (response.status == HttpStatusCode.NotFound.value) {
                 val message =
                     "Endpoint ${this.apiClient.dmUrl} not found. Please ensure that the " +

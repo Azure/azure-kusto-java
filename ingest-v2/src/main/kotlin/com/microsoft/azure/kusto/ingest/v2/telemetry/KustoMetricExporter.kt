@@ -38,8 +38,9 @@ import java.time.format.DateTimeFormatter
  * Column names follow the official ADX OTel Connector schema:
  * https://learn.microsoft.com/en-us/azure/data-explorer/open-telemetry-connector
  *
- * Histograms are expanded into multiple rows (_sum, _count, _min, _max)
- * following the same convention as the official ADX OTel exporter.
+ * Histograms retain summary rows and add cumulative `_bucket` rows with a `le`
+ * upper-bound attribute. Bucket counts retain the point's temporal aggregation
+ * (delta for the owned SDK).
  */
 internal class KustoMetricExporter(
     private val apiClient: KustoBaseApiClient,
@@ -136,7 +137,7 @@ internal class KustoMetricExporter(
         logger.debug("Exported {} metric rows to {}.{}", count, database, table)
     }
 
-    private fun metricToJsonRows(metric: MetricData): List<String> {
+    internal fun metricToJsonRows(metric: MetricData): List<String> {
         val resourceAttrs =
             KustoSpanExporter.attributesToJson(metric.resource.attributes)
         val description = KustoSpanExporter.escapeJson(metric.description)
@@ -250,6 +251,44 @@ internal class KustoMetricExporter(
                                 hp.max,
                                 hp.epochNanos,
                                 attrs,
+                                resourceAttrs,
+                            ),
+                        )
+                    }
+                    // OTel counts are disjoint; `le` rows include all lower buckets.
+                    // Preserve time temporality: the owned SDK exports deltas.
+                    var cumulativeCount = 0L
+                    for ((index, count) in hp.counts.withIndex()) {
+                        cumulativeCount += count
+                        val bucketAttrs =
+                            hp.attributes
+                                .toBuilder()
+                                .put(
+                                    "le",
+                                    // The final OTel bucket has no finite upper bound.
+                                    hp.boundaries
+                                        .getOrNull(index)
+                                        ?.toString() ?: "+Inf",
+                                )
+                                .put(
+                                    "otel.aggregation.temporality",
+                                    metric.histogramData
+                                        .aggregationTemporality
+                                        .name
+                                        .lowercase(),
+                                )
+                                .build()
+                        rows.add(
+                            buildRow(
+                                "${name}_bucket",
+                                type,
+                                unit,
+                                "$description (cumulative bucket)",
+                                cumulativeCount.toDouble(),
+                                hp.epochNanos,
+                                KustoSpanExporter.attributesToJson(
+                                    bucketAttrs,
+                                ),
                                 resourceAttrs,
                             ),
                         )

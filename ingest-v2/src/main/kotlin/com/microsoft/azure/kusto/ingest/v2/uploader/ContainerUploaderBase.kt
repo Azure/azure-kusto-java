@@ -22,6 +22,8 @@ import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
 import com.microsoft.azure.kusto.ingest.v2.source.BlobSource
 import com.microsoft.azure.kusto.ingest.v2.source.CompressionType
 import com.microsoft.azure.kusto.ingest.v2.source.LocalSource
+import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestFailureStage
+import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestRecorder
 import com.microsoft.azure.kusto.ingest.v2.uploader.compression.CompressionException
 import com.microsoft.azure.kusto.ingest.v2.uploader.models.UploadErrorCode
 import com.microsoft.azure.kusto.ingest.v2.uploader.models.UploadResult
@@ -104,8 +106,11 @@ abstract class ContainerUploaderBase(
             }
         }
 
-        // Get containers from configuration
-        val containers = selectContainers(uploadMethod)
+        // Retain configuration failures as more specific than the outer upload stage.
+        val containers =
+            IngestRecorder.recordStage(IngestFailureStage.CONFIGURATION) {
+                selectContainers(uploadMethod)
+            }
 
         if (containers.isEmpty()) {
             logger.error("No containers available for upload")

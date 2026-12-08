@@ -38,29 +38,23 @@ private constructor(
 
     // ── Operational metrics ─────────────────────────────────────────
 
-    /** End-to-end ingestion duration in milliseconds. */
+    /** SDK call duration, not queued ingestion completion latency. */
     val ingestDuration: DoubleHistogram =
         meter.histogramBuilder("kusto.ingest.duration")
-            .setDescription("End-to-end ingestion operation duration")
+            .setDescription("Ingestion SDK call duration")
             .setUnit("ms")
             .build()
 
-    /** Total number of ingestion operations. */
+    /** Logical SDK calls; queued success means submission accepted. */
     val ingestCount: LongCounter =
         meter.counterBuilder("kusto.ingest.count")
-            .setDescription("Total ingestion operations")
+            .setDescription("Completed logical ingestion SDK calls")
             .build()
 
     /** Currently in-flight ingestion operations. */
     val activeOperations: LongUpDownCounter =
         meter.upDownCounterBuilder("kusto.ingest.active_operations")
             .setDescription("Currently in-flight ingestion operations")
-            .build()
-
-    /** Error count by type and permanence. */
-    val errorCount: LongCounter =
-        meter.counterBuilder("kusto.ingest.errors")
-            .setDescription("Ingestion error count")
             .build()
 
     // ── COGS / cost-optimization metrics ────────────────────────────
@@ -178,8 +172,8 @@ private constructor(
 
     /**
      * Shuts down the owned OTel SDK (if one was created internally via
-     * [withTelemetryToKusto]). Forces a final flush of all pending spans and
-     * metrics so telemetry data lands in ADX.
+     * [withTelemetryToKusto]). Shutdown attempts a final span/metric export,
+     * including histogram buckets; delivery to Kusto is not guaranteed.
      *
      * No-op if the OTel instance was supplied externally via
      * [withOpenTelemetry] — the caller owns that lifecycle.

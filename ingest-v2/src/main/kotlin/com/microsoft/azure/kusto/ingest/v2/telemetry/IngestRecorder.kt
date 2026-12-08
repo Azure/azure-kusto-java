@@ -25,24 +25,25 @@ import kotlin.coroutines.CoroutineContext
  * to repeat the boilerplate.
  *
  * Behavior:
- * - If [telemetry] is null this becomes a thin pass-through with zero overhead.
+ * - If [telemetry] is null this becomes a pass-through without recording.
  * - On success: records `ingest.duration`, `ingest.count{outcome=success}`.
- * - On failure: records `ingest.duration`, `ingest.count{outcome=failure}`,
- *   `ingest.errors{type, permanent}`, sets span error status.
+ * - On failure: records `ingest.duration`, `ingest.count{outcome=failure}` with
+ *   terminal failure diagnostics, sets span error status.
+ * - Recognized cancellations use `outcome=cancelled`, not a failure category.
  * - Always: increments / decrements `active_operations`, ends span, feeds an
  *   [OperationRecord] into [advisor].
  *
  * Nesting: the outermost call (e.g.
  * [com.microsoft.azure.kusto.ingest.v2.client.ManagedStreamingIngestClient])
- * owns the operation and is the only one that emits metrics. Inner calls made
- * on its behalf (streaming attempts, queued fallback) only emit child spans and
- * report details (upload time, sizes) into the outer [OutcomeAccumulator], so
- * one user call is counted exactly once. The active operation is tracked via a
- * coroutine context element, not the OTel thread-local context.
+ * owns the logical-call count and duration. Inner calls made on its behalf
+ * (streaming attempts, queued fallback) emit child spans and share details with
+ * the outer [OutcomeAccumulator], so one user call is counted exactly once. The
+ * active operation is tracked via a coroutine context element, not the OTel
+ * thread-local context.
  *
- * The reported `kusto.ingest.kind` is the kind that actually ingested the data
- * (taken from the returned [ExtendedIngestResponse]), so a managed-streaming
- * call that fell back to queued is reported as `queued`.
+ * `kusto.ingest.kind` reports the effective submission path, while
+ * `kusto.ingest.client_kind` retains the outer client's identity across
+ * fallback. Queued success means submission accepted, not ingestion completed.
  */
 internal object IngestRecorder {
     private val logger =
@@ -70,6 +71,9 @@ internal object IngestRecorder {
         database: String,
         table: String,
         source: IngestionSource?,
+        clientKind: String = kind.toAttr(),
+        submissionShape: String = IngestTelemetryAttributes.SHAPE_SINGLE,
+        sourceType: String? = source?.attrSourceType(),
         block: suspend (span: Span?, outcome: OutcomeAccumulator) -> T,
     ): T {
         if (telemetry == null) {
@@ -86,16 +90,20 @@ internal object IngestRecorder {
             Attributes.builder()
                 .put(IngestTelemetryAttributes.DATABASE, database)
                 .put(IngestTelemetryAttributes.TABLE, table)
+                .put(IngestTelemetryAttributes.CLIENT_KIND, clientKind)
+                .put(
+                    IngestTelemetryAttributes.SUBMISSION_SHAPE,
+                    submissionShape,
+                )
                 .put(
                     IngestTelemetryAttributes.INGEST_KIND,
                     kind.toAttr(),
                 )
                 .apply {
+                    sourceType?.let {
+                        put(IngestTelemetryAttributes.SOURCE_TYPE, it)
+                    }
                     source?.let {
-                        put(
-                            IngestTelemetryAttributes.SOURCE_TYPE,
-                            it.attrSourceType(),
-                        )
                         put(
                             IngestTelemetryAttributes
                                 .COMPRESSION_TYPE,
@@ -116,7 +124,6 @@ internal object IngestRecorder {
         val outcome = OutcomeAccumulator()
         val t0 = System.nanoTime()
         var thrown: Exception? = null
-        var permanent = false
         var result: T? = null
 
         try {
@@ -128,16 +135,23 @@ internal object IngestRecorder {
             return r
         } catch (ex: Exception) {
             thrown = ex
-            permanent = (ex as? IngestException)?.isPermanent ?: false
-            telemetry.recordException(span, ex, permanent)
+            if (!ex.isRecognizedCancellation()) {
+                telemetry.recordException(
+                    span,
+                    ex,
+                    (ex as? IngestException)?.isPermanent ?: false,
+                )
+            }
             throw ex
         } finally {
             val durationMs = (System.nanoTime() - t0) / 1_000_000.0
             val outcomeAttr =
-                if (thrown == null) {
-                    IngestTelemetryAttributes.OUTCOME_SUCCESS
-                } else {
-                    IngestTelemetryAttributes.OUTCOME_FAILURE
+                when {
+                    thrown == null ->
+                        IngestTelemetryAttributes.OUTCOME_SUCCESS
+                    thrown.isRecognizedCancellation() ->
+                        IngestTelemetryAttributes.OUTCOME_CANCELLED
+                    else -> IngestTelemetryAttributes.OUTCOME_FAILURE
                 }
             val effectiveKind =
                 (result as? ExtendedIngestResponse)?.ingestionType
@@ -150,6 +164,49 @@ internal object IngestRecorder {
                         effectiveKind.toAttr(),
                     )
                     .put(IngestTelemetryAttributes.OUTCOME, outcomeAttr)
+                    .apply {
+                        if (
+                            thrown != null &&
+                            outcomeAttr ==
+                            IngestTelemetryAttributes
+                                .OUTCOME_FAILURE
+                        ) {
+                            // Earlier failed attempts may have recovered; only
+                            // attach evidence matching the terminal exception.
+                            val failure =
+                                outcome.failure?.takeIf {
+                                    it.appliesTo(thrown)
+                                }
+                                    ?: IngestFailure(
+                                        thrown,
+                                        IngestFailureStage
+                                            .UNKNOWN,
+                                    )
+                            put(
+                                IngestTelemetryAttributes
+                                    .FAILURE_STAGE,
+                                failure.stage.value,
+                            )
+                            put(
+                                IngestTelemetryAttributes
+                                    .ERROR_CATEGORY,
+                                failure.errorCategory(),
+                            )
+                            put(
+                                IngestTelemetryAttributes
+                                    .ERROR_TYPE,
+                                thrown::class.simpleName
+                                    ?: "Unknown",
+                            )
+                            failure.observedHttpStatus()?.let {
+                                put(
+                                    IngestTelemetryAttributes
+                                        .HTTP_STATUS,
+                                    it.toLong(),
+                                )
+                            }
+                        }
+                    }
                     .build()
             span.setAllAttributes(finalAttrs)
             span.setAttribute(
@@ -181,23 +238,6 @@ internal object IngestRecorder {
             telemetry.ingestDuration.record(durationMs, finalAttrs)
             telemetry.ingestCount.add(1, finalAttrs)
             telemetry.activeOperations.add(-1, attrs)
-
-            if (thrown != null) {
-                val errAttrs =
-                    finalAttrs
-                        .toBuilder()
-                        .put(
-                            IngestTelemetryAttributes.ERROR_TYPE,
-                            thrown::class.simpleName ?: "Unknown",
-                        )
-                        .put(
-                            IngestTelemetryAttributes
-                                .ERROR_PERMANENT,
-                            permanent,
-                        )
-                        .build()
-                telemetry.errorCount.add(1, errAttrs)
-            }
 
             // Source / compressed / wasted bytes — emit only when populated.
             if (outcome.bytesSource >= 0) {
@@ -284,11 +324,13 @@ internal object IngestRecorder {
         try {
             return block(child, parent.outcome)
         } catch (ex: Exception) {
-            telemetry.recordException(
-                child,
-                ex,
-                (ex as? IngestException)?.isPermanent ?: false,
-            )
+            if (!ex.isRecognizedCancellation()) {
+                telemetry.recordException(
+                    child,
+                    ex,
+                    (ex as? IngestException)?.isPermanent ?: false,
+                )
+            }
             throw ex
         } finally {
             child.end()
@@ -301,6 +343,33 @@ internal object IngestRecorder {
      */
     suspend fun currentOutcome(): OutcomeAccumulator? =
         currentCoroutineContext()[ActiveRecording]?.outcome
+
+    /**
+     * Captures failure context only; does not time stages or count extra calls.
+     * Preserves a nested failure's more specific stage and rethrows the error
+     * without changing SDK retry decisions or exception classification.
+     */
+    suspend fun <T> recordStage(
+        stage: IngestFailureStage,
+        block: suspend () -> T,
+    ): T {
+        val outcome = currentOutcome() ?: return block()
+        val recording = FailureRecording()
+        try {
+            return withContext(recording) { block() }
+        } catch (ex: Exception) {
+            val nested = outcome.failure
+            if (nested == null || !nested.appliesTo(ex)) {
+                outcome.failure = IngestFailure(ex, stage, recording.httpStatus)
+            }
+            throw ex
+        }
+    }
+
+    /** Retains response status before error-body decoding can fail. */
+    suspend fun recordHttpFailure(status: Int) {
+        currentCoroutineContext()[FailureRecording]?.httpStatus = status
+    }
 
     /** Records a blob upload duration, tagged with the target table. */
     fun recordUpload(
@@ -329,6 +398,11 @@ internal object IngestRecorder {
         companion object Key : CoroutineContext.Key<ActiveRecording>
     }
 
+    private class FailureRecording(var httpStatus: Int? = null) :
+        AbstractCoroutineContextElement(FailureRecording) {
+        companion object Key : CoroutineContext.Key<FailureRecording>
+    }
+
     /** Mutable holder the inner block uses to report observed metrics. */
     class OutcomeAccumulator {
         var bytesSource: Long = -1
@@ -338,6 +412,11 @@ internal object IngestRecorder {
         var fellBackToQueued: Boolean = false
         var batchSize: Int = 1
         var polls: Int = 0
+
+        /**
+         * Last observed failure; emitted only if it matches the terminal error.
+         */
+        var failure: IngestFailure? = null
 
         /** Overrides the reported kind when the result doesn't carry one. */
         var kind: IngestKind? = null

@@ -17,9 +17,19 @@ object IngestTelemetryAttributes {
     /** Target table name. */
     val TABLE: AttributeKey<String> = AttributeKey.stringKey("kusto.table")
 
-    /** Ingestion kind: "streaming" or "queued". */
+    /**
+     * Effective submission path, which can differ from the configured client.
+     */
     val INGEST_KIND: AttributeKey<String> =
         AttributeKey.stringKey("kusto.ingest.kind")
+
+    /** Outer client identity, retained when managed streaming falls back. */
+    val CLIENT_KIND: AttributeKey<String> =
+        AttributeKey.stringKey("kusto.ingest.client_kind")
+
+    /** Single-source or list overload; not Kusto's service-side batching. */
+    val SUBMISSION_SHAPE: AttributeKey<String> =
+        AttributeKey.stringKey("kusto.ingest.submission_shape")
 
     /** Source type: "file", "stream", or "blob". */
     val SOURCE_TYPE: AttributeKey<String> =
@@ -37,7 +47,23 @@ object IngestTelemetryAttributes {
     val ERROR_TYPE: AttributeKey<String> =
         AttributeKey.stringKey("kusto.error.type")
 
-    /** Whether the error is permanent (non-retriable). */
+    /**
+     * Stage of the terminal SDK-call failure, not an earlier recovered attempt.
+     */
+    val FAILURE_STAGE: AttributeKey<String> =
+        AttributeKey.stringKey("kusto.error.stage")
+
+    /**
+     * Bounded diagnostic category; does not imply retryability or permanence.
+     */
+    val ERROR_CATEGORY: AttributeKey<String> =
+        AttributeKey.stringKey("kusto.error.category")
+
+    /** Actual unsuccessful response status, when observed. */
+    val HTTP_STATUS: AttributeKey<Long> =
+        AttributeKey.longKey("http.response.status_code")
+
+    /** Legacy span flag; not used to classify submission-health metrics. */
     val ERROR_PERMANENT: AttributeKey<Boolean> =
         AttributeKey.booleanKey("kusto.error.permanent")
 
@@ -57,7 +83,7 @@ object IngestTelemetryAttributes {
     val SOURCE_BYTES: AttributeKey<Long> =
         AttributeKey.longKey("kusto.source.bytes")
 
-    /** Outcome: "success" or "failure". */
+    /** SDK call outcome: "success", "failure", or "cancelled". */
     val OUTCOME: AttributeKey<String> =
         AttributeKey.stringKey("kusto.ingest.outcome")
 
@@ -72,9 +98,13 @@ object IngestTelemetryAttributes {
     // Constant attribute values
     const val KIND_STREAMING = "streaming"
     const val KIND_QUEUED = "queued"
+    const val CLIENT_MANAGED_STREAMING = "managed_streaming"
+    const val SHAPE_SINGLE = "single"
+    const val SHAPE_MULTI = "multi"
     const val SOURCE_FILE = "file"
     const val SOURCE_STREAM = "stream"
     const val SOURCE_BLOB = "blob"
     const val OUTCOME_SUCCESS = "success"
     const val OUTCOME_FAILURE = "failure"
+    const val OUTCOME_CANCELLED = "cancelled"
 }

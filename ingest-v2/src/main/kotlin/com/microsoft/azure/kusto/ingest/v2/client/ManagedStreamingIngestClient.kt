@@ -21,6 +21,9 @@ import com.microsoft.azure.kusto.ingest.v2.models.StatusResponse
 import com.microsoft.azure.kusto.ingest.v2.source.BlobSource
 import com.microsoft.azure.kusto.ingest.v2.source.IngestionSource
 import com.microsoft.azure.kusto.ingest.v2.source.LocalSource
+import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestFailureStage
+import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestRecorder
+import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestTelemetryAttributes
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.future.future
@@ -95,22 +98,8 @@ internal constructor(
         source: IngestionSource,
         ingestRequestProperties: IngestRequestProperties?,
     ): ExtendedIngestResponse {
-        // Extract database and table from properties
-
-        requireNotNull(database.trim().isNotEmpty()) {
-            "database cannot be blank"
-        }
-        requireNotNull(table.trim().isNotEmpty()) { "table cannot be blank" }
-
-        val effectiveProperties =
-            ingestRequestProperties?.withFormatFromSource(source)
-                ?: IngestRequestPropertiesBuilder.create()
-                    .build()
-                    .withFormatFromSource(source)
-
-        // Wrap with a single outer span/metrics record covering the
-        // streaming-attempt-then-maybe-queued-fallback path, so dashboards see
-        // exactly one ingest_count{kind=streaming|queued, outcome=...} per call.
+        // Count one logical SDK call across streaming retries and queued fallback.
+        // Queued success means submission accepted, not final ingestion completion.
         return com.microsoft.azure.kusto.ingest.v2.telemetry.IngestRecorder
             .record(
                 telemetry = telemetry,
@@ -125,7 +114,29 @@ internal constructor(
                 database = database,
                 table = table,
                 source = source,
+                clientKind =
+                IngestTelemetryAttributes
+                    .CLIENT_MANAGED_STREAMING,
             ) { _, outcome ->
+                // Include preparation failures without changing the existing checks.
+                val effectiveProperties =
+                    IngestRecorder.recordStage(
+                        IngestFailureStage.VALIDATION,
+                    ) {
+                        requireNotNull(database.trim().isNotEmpty()) {
+                            "database cannot be blank"
+                        }
+                        requireNotNull(table.trim().isNotEmpty()) {
+                            "table cannot be blank"
+                        }
+                        ingestRequestProperties?.withFormatFromSource(
+                            source,
+                        )
+                            ?: IngestRequestPropertiesBuilder
+                                .create()
+                                .build()
+                                .withFormatFromSource(source)
+                    }
                 outcome.bytesSource =
                     com.microsoft.azure.kusto.ingest.v2.telemetry
                         .IngestRecorder
@@ -146,9 +157,13 @@ internal constructor(
                             effectiveProperties,
                         )
                     else ->
-                        throw IllegalArgumentException(
-                            "Unsupported source type: ${source::class.simpleName}",
-                        )
+                        IngestRecorder.recordStage(
+                            IngestFailureStage.VALIDATION,
+                        ) {
+                            throw IllegalArgumentException(
+                                "Unsupported source type: ${source::class.simpleName}",
+                            )
+                        }
                 }
             }
     }

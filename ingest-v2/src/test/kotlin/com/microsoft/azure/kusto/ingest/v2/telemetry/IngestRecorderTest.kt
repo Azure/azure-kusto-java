@@ -6,6 +6,7 @@ import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
 import com.microsoft.azure.kusto.ingest.v2.common.models.ExtendedIngestResponse
 import com.microsoft.azure.kusto.ingest.v2.common.models.IngestKind
 import com.microsoft.azure.kusto.ingest.v2.models.IngestResponse
+import com.microsoft.azure.kusto.ingest.v2.uploader.models.UploadErrorCode
 import io.opentelemetry.sdk.OpenTelemetrySdk
 import io.opentelemetry.sdk.metrics.SdkMeterProvider
 import io.opentelemetry.sdk.metrics.data.MetricData
@@ -13,6 +14,7 @@ import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader
 import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter
 import io.opentelemetry.sdk.trace.SdkTracerProvider
 import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -22,7 +24,9 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.ZoneOffset
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 
 class IngestRecorderTest {
     private lateinit var spanExporter: InMemorySpanExporter
@@ -142,19 +146,13 @@ class IngestRecorderTest {
                 .single()
                 .attributes[IngestTelemetryAttributes.OUTCOME],
         )
-        val error =
-            metrics.single { it.name == "kusto.ingest.errors" }
-                .longSumData
-                .points
-                .single()
+        val error = countPoints(metrics).single()
         assertEquals(
             "IngestException",
             error.attributes[IngestTelemetryAttributes.ERROR_TYPE],
         )
-        assertEquals(
-            true,
-            error.attributes[IngestTelemetryAttributes.ERROR_PERMANENT],
-        )
+        assertNull(error.attributes[IngestTelemetryAttributes.ERROR_PERMANENT])
+        assertFalse(metrics.any { it.name == "kusto.ingest.errors" })
     }
 
     @Test
@@ -229,5 +227,181 @@ class IngestRecorderTest {
     @Test
     fun `no active operation outside a recorded call`() {
         runBlocking { assertNull(IngestRecorder.currentOutcome()) }
+    }
+
+    @Test
+    fun `http diagnostics do not change the thrown exception`() {
+        val original = IngestException("Status: 429", isPermanent = true)
+        val thrown =
+            assertThrows<IngestException> {
+                runBlocking {
+                    record(IngestKind.QUEUED) {
+                        IngestRecorder.recordStage(
+                            IngestFailureStage.QUEUED_SUBMIT,
+                        ) {
+                            IngestRecorder.recordHttpFailure(429)
+                            throw original
+                        }
+                    }
+                }
+            }
+        assertSame(original, thrown)
+        assertEquals(true, thrown.isPermanent)
+        assertNull(thrown.failureCode)
+        val attrs =
+            countPoints(metricReader.collectAllMetrics())
+                .single()
+                .attributes
+        assertEquals(
+            "queued_submit",
+            attrs[IngestTelemetryAttributes.FAILURE_STAGE],
+        )
+        assertEquals(
+            "throttling",
+            attrs[IngestTelemetryAttributes.ERROR_CATEGORY],
+        )
+        assertEquals(429L, attrs[IngestTelemetryAttributes.HTTP_STATUS])
+    }
+
+    @Test
+    fun `recovered errors do not label a successful call as failed`() {
+        runBlocking {
+            record(IngestKind.STREAMING) {
+                runCatching {
+                    IngestRecorder.recordStage(
+                        IngestFailureStage.STREAMING_ATTEMPT,
+                    ) {
+                        IngestRecorder.recordHttpFailure(503)
+                        throw IngestException("temporary")
+                    }
+                }
+                response(IngestKind.STREAMING)
+            }
+        }
+        val attrs =
+            countPoints(metricReader.collectAllMetrics())
+                .single()
+                .attributes
+        assertEquals("success", attrs[IngestTelemetryAttributes.OUTCOME])
+        assertNull(attrs[IngestTelemetryAttributes.FAILURE_STAGE])
+        assertNull(attrs[IngestTelemetryAttributes.HTTP_STATUS])
+    }
+
+    @Test
+    fun `failed fallback reports the terminal stage not a recovered http error`() {
+        assertThrows<IngestException> {
+            runBlocking {
+                record(IngestKind.STREAMING) {
+                    runCatching {
+                        IngestRecorder.recordStage(
+                            IngestFailureStage.STREAMING_ATTEMPT,
+                        ) {
+                            IngestRecorder.recordHttpFailure(429)
+                            throw IngestException("throttled")
+                        }
+                    }
+                    IngestRecorder.recordStage(
+                        IngestFailureStage.PREPARE_UPLOAD,
+                    ) {
+                        throw IngestException("upload failed")
+                    }
+                }
+            }
+        }
+        val attrs =
+            countPoints(metricReader.collectAllMetrics())
+                .single()
+                .attributes
+        assertEquals(
+            "prepare_upload",
+            attrs[IngestTelemetryAttributes.FAILURE_STAGE],
+        )
+        assertEquals("unknown", attrs[IngestTelemetryAttributes.ERROR_CATEGORY])
+        assertNull(attrs[IngestTelemetryAttributes.HTTP_STATUS])
+    }
+
+    @Test
+    fun `configuration failure retains its stage through upload wrapping`() {
+        assertThrows<IngestException> {
+            runBlocking {
+                record(IngestKind.QUEUED) {
+                    IngestRecorder.recordStage(
+                        IngestFailureStage.PREPARE_UPLOAD,
+                    ) {
+                        try {
+                            IngestRecorder.recordStage(
+                                IngestFailureStage.CONFIGURATION,
+                            ) {
+                                throw IllegalStateException(
+                                    "configuration unavailable",
+                                )
+                            }
+                        } catch (ex: IllegalStateException) {
+                            throw IngestException("upload failed", ex)
+                        }
+                    }
+                }
+            }
+        }
+        val attrs =
+            countPoints(metricReader.collectAllMetrics())
+                .single()
+                .attributes
+        assertEquals(
+            "configuration",
+            attrs[IngestTelemetryAttributes.FAILURE_STAGE],
+        )
+    }
+
+    @Test
+    fun `wrapped cancellation is not a terminal failure metric`() {
+        val original =
+            IngestException("wrapped", CancellationException("cancelled"))
+        val thrown =
+            assertThrows<IngestException> {
+                runBlocking {
+                    record(IngestKind.STREAMING) { throw original }
+                }
+            }
+        assertSame(original, thrown)
+        val metrics = metricReader.collectAllMetrics()
+        val attrs = countPoints(metrics).single().attributes
+        assertEquals("cancelled", attrs[IngestTelemetryAttributes.OUTCOME])
+        assertNull(attrs[IngestTelemetryAttributes.ERROR_CATEGORY])
+        assertEquals(
+            0L,
+            metrics.single { it.name == "kusto.ingest.active_operations" }
+                .longSumData
+                .points
+                .sumOf { it.value },
+        )
+    }
+
+    @Test
+    fun `generic streaming size subcode is not trusted as a size diagnosis`() {
+        assertThrows<IngestException> {
+            runBlocking {
+                record(IngestKind.STREAMING) {
+                    IngestRecorder.recordStage(
+                        IngestFailureStage.STREAMING_ATTEMPT,
+                    ) {
+                        throw IngestException(
+                            "generic failure",
+                            failureSubCode =
+                            UploadErrorCode
+                                .SOURCE_SIZE_LIMIT_EXCEEDED
+                                .toString(),
+                            isPermanent = true,
+                        )
+                    }
+                }
+            }
+        }
+        val attrs =
+            countPoints(metricReader.collectAllMetrics())
+                .single()
+                .attributes
+        assertEquals("unknown", attrs[IngestTelemetryAttributes.ERROR_CATEGORY])
+        assertNull(attrs[IngestTelemetryAttributes.ERROR_PERMANENT])
     }
 }

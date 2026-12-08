@@ -23,6 +23,8 @@ import com.microsoft.azure.kusto.ingest.v2.source.CompressionType
 import com.microsoft.azure.kusto.ingest.v2.source.FileSource
 import com.microsoft.azure.kusto.ingest.v2.source.IngestionSource
 import com.microsoft.azure.kusto.ingest.v2.source.StreamSource
+import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestFailureStage
+import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestRecorder
 import com.microsoft.azure.kusto.ingest.v2.uploader.models.UploadErrorCode
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
@@ -210,10 +212,12 @@ internal constructor(
     ): ExtendedIngestResponse {
         // Inject format from source into properties
         val effectiveProperties =
-            ingestRequestProperties?.withFormatFromSource(source)
-                ?: IngestRequestPropertiesBuilder.create()
-                    .build()
-                    .withFormatFromSource(source)
+            IngestRecorder.recordStage(IngestFailureStage.VALIDATION) {
+                ingestRequestProperties?.withFormatFromSource(source)
+                    ?: IngestRequestPropertiesBuilder.create()
+                        .build()
+                        .withFormatFromSource(source)
+            }
         // Streaming ingestion processes one source at a time
         val maxSize =
             getMaxStreamingIngestSize(
@@ -226,15 +230,19 @@ internal constructor(
                 logger.info(
                     "Streaming ingestion from BlobSource: ${source.blobPath}",
                 )
-                submitStreamingIngestion(
-                    database = database,
-                    table = table,
-                    // Not used for blob-based streaming
-                    data = ByteArray(0),
-                    ingestProperties = effectiveProperties,
-                    blobUrl = source.blobPath,
-                    compressionType = source.compressionType,
-                )
+                IngestRecorder.recordStage(
+                    IngestFailureStage.STREAMING_ATTEMPT,
+                ) {
+                    submitStreamingIngestion(
+                        database = database,
+                        table = table,
+                        // Not used for blob-based streaming
+                        data = ByteArray(0),
+                        ingestProperties = effectiveProperties,
+                        blobUrl = source.blobPath,
+                        compressionType = source.compressionType,
+                    )
+                }
             }
             is FileSource,
             is StreamSource,
@@ -248,29 +256,47 @@ internal constructor(
                 logger.info(
                     "Streaming ingestion from ${source::class.simpleName}: $name",
                 )
-                val data = source.data().readBytes()
+                val data =
+                    IngestRecorder.recordStage(
+                        IngestFailureStage.PREPARE_UPLOAD,
+                    ) {
+                        source.data().readBytes()
+                    }
                 val contentSize = data.size
-                if (contentSize > maxSize) {
-                    val message =
-                        "Request content size $contentSize exceeds the maximum allowed size of $STREAMING_MAX_REQ_BODY_SIZE bytes."
-                    throw IngestException(message = message, isPermanent = true)
+                IngestRecorder.recordStage(IngestFailureStage.VALIDATION) {
+                    if (contentSize > maxSize) {
+                        val message =
+                            "Request content size $contentSize exceeds the maximum allowed size of $STREAMING_MAX_REQ_BODY_SIZE bytes."
+                        throw IngestException(
+                            message = message,
+                            isPermanent = true,
+                        )
+                    }
                 }
-                submitStreamingIngestion(
-                    database = database,
-                    table = table,
-                    data = data,
-                    ingestProperties = effectiveProperties,
-                    blobUrl = null,
-                    compressionType = source.compressionType,
-                )
-                source.close()
+                IngestRecorder.recordStage(
+                    IngestFailureStage.STREAMING_ATTEMPT,
+                ) {
+                    submitStreamingIngestion(
+                        database = database,
+                        table = table,
+                        data = data,
+                        ingestProperties = effectiveProperties,
+                        blobUrl = null,
+                        compressionType = source.compressionType,
+                    )
+                }
+                IngestRecorder.recordStage(IngestFailureStage.PREPARE_UPLOAD) {
+                    source.close()
+                }
             }
             else -> {
-                throw IngestException(
-                    message =
-                    "Unsupported source type for streaming ingestion: ${source::class.simpleName}",
-                    isPermanent = true,
-                )
+                IngestRecorder.recordStage(IngestFailureStage.VALIDATION) {
+                    throw IngestException(
+                        message =
+                        "Unsupported source type for streaming ingestion: ${source::class.simpleName}",
+                        isPermanent = true,
+                    )
+                }
             }
         }
         // Streaming ingestion doesn't return an operation ID from the server
@@ -422,6 +448,8 @@ internal constructor(
             val ingestResponseBody = response.body()
             return ingestResponseBody
         } else {
+            // Capture the real status before existing error parsing/wrapping can obscure it.
+            IngestRecorder.recordHttpFailure(response.status)
             if (response.status == HttpStatusCode.NotFound.value) {
                 val message =
                     "Endpoint $engineUrl not found. Please ensure the cluster is reachable and supports streaming ingestion."

@@ -1,0 +1,413 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+package com.microsoft.azure.kusto.ingest.v2.telemetry
+
+import com.azure.core.credential.AccessToken
+import com.azure.core.credential.TokenCredential
+import com.microsoft.azure.kusto.ingest.v2.KustoBaseApiClient
+import com.microsoft.azure.kusto.ingest.v2.client.ManagedStreamingIngestClient
+import com.microsoft.azure.kusto.ingest.v2.client.QueuedIngestClient
+import com.microsoft.azure.kusto.ingest.v2.client.StreamingIngestClient
+import com.microsoft.azure.kusto.ingest.v2.client.policy.DefaultManagedStreamingPolicy
+import com.microsoft.azure.kusto.ingest.v2.client.policy.ManagedStreamingPolicy
+import com.microsoft.azure.kusto.ingest.v2.common.CachedConfigurationData
+import com.microsoft.azure.kusto.ingest.v2.common.ConfigurationCache
+import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
+import com.microsoft.azure.kusto.ingest.v2.common.models.ClientDetails
+import com.microsoft.azure.kusto.ingest.v2.models.ConfigurationResponse
+import com.microsoft.azure.kusto.ingest.v2.models.Format
+import com.microsoft.azure.kusto.ingest.v2.models.IngestRequestProperties
+import com.microsoft.azure.kusto.ingest.v2.source.BlobSource
+import com.microsoft.azure.kusto.ingest.v2.source.CompressionType
+import com.microsoft.azure.kusto.ingest.v2.source.IngestionSource
+import com.microsoft.azure.kusto.ingest.v2.source.LocalSource
+import com.microsoft.azure.kusto.ingest.v2.source.StreamSource
+import com.microsoft.azure.kusto.ingest.v2.uploader.IUploader
+import com.microsoft.azure.kusto.ingest.v2.uploader.models.UploadErrorCode
+import com.microsoft.azure.kusto.ingest.v2.uploader.models.UploadResults
+import com.sun.net.httpserver.HttpServer
+import io.opentelemetry.api.common.Attributes
+import io.opentelemetry.sdk.OpenTelemetrySdk
+import io.opentelemetry.sdk.metrics.SdkMeterProvider
+import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader
+import kotlinx.coroutines.runBlocking
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.CsvSource
+import reactor.core.publisher.Mono
+import java.io.ByteArrayInputStream
+import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
+import java.time.Duration
+import java.time.OffsetDateTime
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.assertEquals
+import kotlin.test.assertNull
+import kotlin.test.assertSame
+
+class SubmissionHealthTest {
+    private lateinit var reader: InMemoryMetricReader
+    private lateinit var sdk: OpenTelemetrySdk
+    private lateinit var telemetry: IngestTelemetry
+    private lateinit var apiClient: KustoBaseApiClient
+    private lateinit var queued: QueuedIngestClient
+    private lateinit var server: HttpServer
+    private val requests = AtomicInteger()
+    private val uploads = AtomicInteger()
+
+    @Volatile private var responseStatus = 200
+
+    @Volatile private var responseBody = """{"ingestionOperationId":"op-1"}"""
+    private val uploadFailure = IngestException("upload failed")
+
+    @Volatile private var tokenFailure: Exception? = null
+
+    @BeforeEach
+    fun setup() {
+        reader = InMemoryMetricReader.create()
+        sdk =
+            OpenTelemetrySdk.builder()
+                .setMeterProvider(
+                    SdkMeterProvider.builder()
+                        .registerMetricReader(reader)
+                        .build(),
+                )
+                .build()
+        telemetry = IngestTelemetry.create(sdk)
+        server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            exchange.use {
+                requests.incrementAndGet()
+                exchange.requestBody.readBytes()
+                val authenticated =
+                    exchange.requestHeaders.getFirst("Authorization") !=
+                        null
+                val status = if (authenticated) responseStatus else 401
+                val body = if (authenticated) responseBody else "{}"
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                if (!authenticated) {
+                    exchange.responseHeaders.add("WWW-Authenticate", "Bearer")
+                }
+                val bytes = body.toByteArray()
+                exchange.sendResponseHeaders(status, bytes.size.toLong())
+                exchange.responseBody.write(bytes)
+            }
+        }
+        server.start()
+        val credential = TokenCredential {
+            tokenFailure?.let { Mono.error(it) }
+                ?: Mono.just(
+                    AccessToken(
+                        "test-token",
+                        OffsetDateTime.now().plusHours(1),
+                    ),
+                )
+        }
+        apiClient =
+            KustoBaseApiClient(
+                dmUrl = "http://127.0.0.1:${server.address.port}",
+                tokenCredential = credential,
+                skipSecurityChecks = true,
+                clientDetails = ClientDetails.createDefault(),
+            )
+        val cache =
+            object : ConfigurationCache {
+                override val refreshInterval = Duration.ofHours(1)
+
+                override suspend fun getConfiguration() =
+                    CachedConfigurationData(ConfigurationResponse())
+
+                override fun close() {}
+            }
+        val uploader =
+            object : IUploader {
+                override var ignoreSizeLimit = false
+
+                override suspend fun uploadAsync(
+                    local: LocalSource,
+                ): BlobSource {
+                    uploads.incrementAndGet()
+                    throw uploadFailure
+                }
+
+                override suspend fun uploadManyAsync(
+                    localSources: List<LocalSource>,
+                ): UploadResults = error("not used")
+
+                override fun uploadAsyncJava(
+                    local: LocalSource,
+                ): CompletableFuture<BlobSource> = error("not used")
+
+                override fun uploadManyAsyncJava(
+                    localSources: List<LocalSource>,
+                ): CompletableFuture<UploadResults> = error("not used")
+
+                override fun close() {}
+            }
+        queued =
+            QueuedIngestClient(
+                apiClient,
+                cache,
+                uploader,
+                telemetry = telemetry,
+            )
+    }
+
+    @AfterEach
+    fun close() {
+        server.stop(0)
+        sdk.close()
+    }
+
+    private fun attributes(): Attributes =
+        reader.collectAllMetrics()
+            .single { it.name == "kusto.ingest.count" }
+            .longSumData
+            .points
+            .single()
+            .let {
+                assertEquals(1L, it.value)
+                it.attributes
+            }
+
+    private fun blob(name: String = "one.csv") =
+        BlobSource("https://example.blob.core.windows.net/input/$name")
+
+    @Test
+    fun `accepted multi source submission is counted once with blob dimensions`() =
+        runBlocking {
+            queued.ingestAsync(
+                "db",
+                "table",
+                listOf(blob(), blob("two.csv")),
+                null,
+            )
+            val attrs = attributes()
+            assertEquals(
+                "success",
+                attrs[IngestTelemetryAttributes.OUTCOME],
+            )
+            assertEquals(
+                "queued",
+                attrs[IngestTelemetryAttributes.CLIENT_KIND],
+            )
+            assertEquals(
+                "blob",
+                attrs[IngestTelemetryAttributes.SOURCE_TYPE],
+            )
+            assertEquals(
+                "multi",
+                attrs[IngestTelemetryAttributes.SUBMISSION_SHAPE],
+            )
+            assertNull(attrs[IngestTelemetryAttributes.FAILURE_STAGE])
+            assertEquals(0, uploads.get())
+        }
+
+    @Test
+    fun `invalid multi source submission is classified before a request is made`() {
+        assertThrows<IllegalArgumentException> {
+            runBlocking {
+                queued.ingestAsync("db", "table", emptyList<BlobSource>(), null)
+            }
+        }
+        val attrs = attributes()
+        assertEquals("failure", attrs[IngestTelemetryAttributes.OUTCOME])
+        assertEquals(
+            "validation",
+            attrs[IngestTelemetryAttributes.FAILURE_STAGE],
+        )
+        assertEquals(
+            "invalid_input",
+            attrs[IngestTelemetryAttributes.ERROR_CATEGORY],
+        )
+        assertEquals(0, requests.get())
+    }
+
+    @Test
+    fun `queued status is captured without changing exception fields`() {
+        responseStatus = 429
+        val thrown =
+            assertThrows<IngestException> {
+                runBlocking {
+                    queued.ingestAsync("db", "table", blob(), null)
+                }
+            }
+        assertNull(thrown.failureCode)
+        assertEquals(true, thrown.isPermanent)
+        val attrs = attributes()
+        assertEquals(429L, attrs[IngestTelemetryAttributes.HTTP_STATUS])
+        assertEquals(
+            "throttling",
+            attrs[IngestTelemetryAttributes.ERROR_CATEGORY],
+        )
+        assertEquals(
+            "queued_submit",
+            attrs[IngestTelemetryAttributes.FAILURE_STAGE],
+        )
+    }
+
+    @ParameterizedTest
+    @CsvSource("404,not_found,false", "503,service,true")
+    fun `http category does not change existing permanence`(
+        status: Int,
+        category: String,
+        permanent: Boolean,
+    ) {
+        responseStatus = status
+        val thrown =
+            assertThrows<IngestException> {
+                runBlocking {
+                    queued.ingestAsync("db", "table", blob(), null)
+                }
+            }
+        assertEquals(permanent, thrown.isPermanent)
+        assertEquals(if (status == 404) status else null, thrown.failureCode)
+        val attrs = attributes()
+        assertEquals(
+            status.toLong(),
+            attrs[IngestTelemetryAttributes.HTTP_STATUS],
+        )
+        assertEquals(category, attrs[IngestTelemetryAttributes.ERROR_CATEGORY])
+    }
+
+    @Test
+    fun `http status survives error body parsing failure`() {
+        responseStatus = 403
+        responseBody = "not-json"
+        assertThrows<Exception> {
+            runBlocking { queued.ingestAsync("db", "table", blob(), null) }
+        }
+        val attrs = attributes()
+        assertEquals(403L, attrs[IngestTelemetryAttributes.HTTP_STATUS])
+        assertEquals(
+            "authorization",
+            attrs[IngestTelemetryAttributes.ERROR_CATEGORY],
+        )
+    }
+
+    @Test
+    fun `upload failure keeps caller source type and submission stage`() {
+        val source =
+            StreamSource(ByteArrayInputStream(byteArrayOf(1)), Format.csv)
+        val thrown =
+            assertThrows<IngestException> {
+                runBlocking {
+                    queued.ingestAsync("db", "table", source, null)
+                }
+            }
+        assertSame(uploadFailure, thrown)
+        val attrs = attributes()
+        assertEquals("stream", attrs[IngestTelemetryAttributes.SOURCE_TYPE])
+        assertEquals(
+            "single",
+            attrs[IngestTelemetryAttributes.SUBMISSION_SHAPE],
+        )
+        assertEquals(
+            "prepare_upload",
+            attrs[IngestTelemetryAttributes.FAILURE_STAGE],
+        )
+        assertEquals(0, requests.get())
+    }
+
+    @Test
+    fun `managed property preparation is inside the recording boundary`() {
+        val original = IllegalArgumentException("cannot prepare source format")
+        val source =
+            object : IngestionSource(Format.csv, CompressionType.NONE) {
+                var failFormat = false
+                override val format: Format
+                    get() = if (failFormat) throw original else Format.csv
+            }
+        source.failFormat = true
+        val managed =
+            ManagedStreamingIngestClient(
+                StreamingIngestClient(apiClient),
+                queued,
+                DefaultManagedStreamingPolicy(),
+                telemetry = telemetry,
+            )
+        val thrown =
+            assertThrows<IllegalArgumentException> {
+                runBlocking {
+                    managed.ingestAsync("db", "table", source, null)
+                }
+            }
+        assertEquals(original.message, thrown.message)
+        val attrs = attributes()
+        assertEquals(
+            "managed_streaming",
+            attrs[IngestTelemetryAttributes.CLIENT_KIND],
+        )
+        assertEquals(
+            "validation",
+            attrs[IngestTelemetryAttributes.FAILURE_STAGE],
+        )
+    }
+
+    @Test
+    fun `managed route retains client identity without changing blank name behavior`() =
+        runBlocking {
+            val policy =
+                object :
+                    ManagedStreamingPolicy by DefaultManagedStreamingPolicy() {
+                    override fun shouldDefaultToQueuedIngestion(
+                        source: IngestionSource,
+                        database: String,
+                        table: String,
+                        props: IngestRequestProperties?,
+                    ) = true
+                }
+            val managed =
+                ManagedStreamingIngestClient(
+                    StreamingIngestClient(
+                        apiClient,
+                        telemetry = telemetry,
+                    ),
+                    queued,
+                    policy,
+                    telemetry = telemetry,
+                )
+            managed.ingestAsync("", "", blob(), null)
+            val attrs = attributes()
+            assertEquals(
+                "success",
+                attrs[IngestTelemetryAttributes.OUTCOME],
+            )
+            assertEquals(
+                "managed_streaming",
+                attrs[IngestTelemetryAttributes.CLIENT_KIND],
+            )
+            assertEquals(
+                "queued",
+                attrs[IngestTelemetryAttributes.INGEST_KIND],
+            )
+        }
+
+    @Test
+    fun `streaming generic wrapper remains unchanged but timeout diagnosis uses its cause`() {
+        tokenFailure = SocketTimeoutException("timed out")
+        val streaming = StreamingIngestClient(apiClient, telemetry = telemetry)
+        val thrown =
+            assertThrows<IngestException> {
+                runBlocking {
+                    streaming.ingestAsync("db", "table", blob(), null)
+                }
+            }
+        assertEquals(true, thrown.isPermanent)
+        assertEquals(
+            UploadErrorCode.SOURCE_SIZE_LIMIT_EXCEEDED.toString(),
+            thrown.failureSubCode,
+        )
+        val attrs = attributes()
+        assertEquals(
+            "streaming_attempt",
+            attrs[IngestTelemetryAttributes.FAILURE_STAGE],
+        )
+        assertEquals("timeout", attrs[IngestTelemetryAttributes.ERROR_CATEGORY])
+        assertNull(attrs[IngestTelemetryAttributes.HTTP_STATUS])
+    }
+}
