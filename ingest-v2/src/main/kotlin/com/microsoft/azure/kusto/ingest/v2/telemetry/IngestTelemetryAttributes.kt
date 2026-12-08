@@ -27,6 +27,13 @@ object IngestTelemetryAttributes {
     val CLIENT_KIND: AttributeKey<String> =
         AttributeKey.stringKey("kusto.ingest.client_kind")
 
+    /**
+     * Last observed route decision; selection does not imply a successful
+     * request.
+     */
+    val ROUTE_REASON: AttributeKey<String> =
+        AttributeKey.stringKey("kusto.ingest.route.reason")
+
     /** Single-source or list overload; not Kusto's service-side batching. */
     val SUBMISSION_SHAPE: AttributeKey<String> =
         AttributeKey.stringKey("kusto.ingest.submission_shape")

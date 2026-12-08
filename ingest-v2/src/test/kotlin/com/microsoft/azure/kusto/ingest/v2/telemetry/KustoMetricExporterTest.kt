@@ -63,10 +63,34 @@ class KustoMetricExporterTest {
                     }
                 }
             }
+            val metrics = reader.collectAllMetrics()
+            val exporter = KustoMetricExporter(mockk(), mockk(), "db")
+            for (
+            name in
+            listOf("kusto.ingest.count", "kusto.ingest.duration")
+            ) {
+                for (
+                json in
+                exporter.metricToJsonRows(
+                    metrics.single { it.name == name },
+                )
+                ) {
+                    val attributes =
+                        Json.parseToJsonElement(json)
+                            .jsonObject["MetricAttributes"]!!
+                            .jsonObject
+                    assertEquals(
+                        "explicit_client",
+                        attributes["kusto.ingest.route.reason"]!!
+                            .jsonPrimitive
+                            .content,
+                    )
+                }
+            }
             val rows =
-                KustoMetricExporter(mockk(), mockk(), "db")
+                exporter
                     .metricToJsonRows(
-                        reader.collectAllMetrics().single {
+                        metrics.single {
                             it.name == "kusto.ingest.stage.duration"
                         },
                     )

@@ -1,7 +1,7 @@
 # Ingestion telemetry
 
-Customer guide to observing SDK submission health, latency, bottlenecks and
-managed-streaming recovery through customer-managed OpenTelemetry or direct
+Customer guide to observing SDK submission health, latency, bottlenecks, routing
+and managed-streaming recovery through customer-managed OpenTelemetry or direct
 export to your Kusto environment.
 
 ## SDK submission latency
@@ -287,6 +287,102 @@ Only use that summary query for the SDK-owned delta exporter; externally exporte
 cumulative series require reset-aware delta conversion first. For percentiles,
 use histogram buckets as described above, retaining the stage/group dimensions
 and selecting the appropriate instrument. Do not mix different bucket layouts.
+
+## Why a call used streaming or queued ingestion
+
+`kusto.ingest.route.reason` explains the last routing decision observed in a
+logical call. It is included on the existing `kusto.ingest.count`,
+`kusto.ingest.duration`, and root span. There is no additional routing counter.
+Use it together with the stable `kusto.ingest.client_kind`, effective
+`kusto.ingest.kind`, and final `kusto.ingest.outcome`.
+
+| Reason | Meaning |
+|---|---|
+| `explicit_client` | Application directly used a queued or streaming client |
+| `streaming_selected` | Managed client selected streaming; it may subsequently retry streaming |
+| `size_threshold` | Managed client's existing local-source size check selected queued ingestion |
+| `policy_selected` | Managed policy selected queued before a streaming attempt |
+| `streaming_recovery` | Managed client selected queued after unsuccessful streaming |
+| `not_selected` | Managed call ended before selecting a path, for example during source/property preparation |
+
+These are **selection reasons, not confirmations of a successful HTTP request**.
+A selected path can fail or be cancelled during preparation/submission. Filter
+by `kusto.ingest.outcome` when comparing successful submissions. With
+`not_selected`, do not treat the existing optimistic `kusto.ingest.kind` value
+as evidence that a request occurred; inspect executed stages/spans instead.
+
+The local-source size decision uses the SDK's existing `InputStream.available()`
+check against its configured size factor. That is not a reliable total-payload
+measurement for every stream. Blob references do not use that local-stream check.
+Telemetry reports the decision actually made; it does not read the source again,
+change thresholds, or change which policy checks run.
+
+`policy_selected` describes the policy's observed choice, not its internal
+reason. A policy can, for example, remember a prior service condition or use
+application-specific rules. No explanation such as "streaming disabled" is
+inferred from a final exception message. Likewise, `streaming_recovery` does not
+assert a specific exhaustion/permanence classification.
+
+### Routing history and recovery
+
+Only the root span emits `kusto.ingest.route` events. Each event contains
+`kusto.ingest.route.reason` and the selected `kusto.ingest.kind`.
+Nested clients do not reclassify managed work as `explicit_client`, and streaming
+retries do not add routing decisions when the selected path has not changed.
+For example:
+
+```text
+streaming_selected (streaming) -> streaming_recovery (queued)
+```
+
+The final count/duration/span reason is `streaming_recovery`, even if queued
+fallback fails. A call routed directly to queued ingestion by size or policy has
+only that initial selection event and is **not** counted as a recovery fallback.
+A pre-selection failure has `not_selected` and no route event.
+
+Use the shared stage/recovery measurements to inspect time spent in the selected
+paths. Routing adds context rather than another copy of those measurements.
+Compare similar sources/targets; differences between routing groups alone do
+not prove that choosing another route would improve latency or reduce cost.
+
+### Routing analysis in Kusto
+
+With the SDK-owned direct delta exporter, count calls by final reason and outcome:
+
+```kql
+OTELMetrics
+| where Timestamp > ago(1h) and MetricName == "kusto.ingest.count"
+| extend Reason = tostring(MetricAttributes["kusto.ingest.route.reason"]),
+         ClientKind = tostring(MetricAttributes["kusto.ingest.client_kind"]),
+         Kind = tostring(MetricAttributes["kusto.ingest.kind"]),
+         Outcome = tostring(MetricAttributes["kusto.ingest.outcome"]),
+         Db = tostring(MetricAttributes["kusto.database"]),
+         TargetTable = tostring(MetricAttributes["kusto.table"]),
+         SourceType = tostring(MetricAttributes["kusto.source.type"])
+| where isnotempty(Reason)
+| summarize Calls = sum(MetricValue)
+    by Reason, ClientKind, Kind, Outcome, Db, TargetTable, SourceType
+| order by Calls desc
+```
+
+Older telemetry without the new attribute is excluded, not treated as an unknown
+SDK decision. Customer-managed cumulative counters require reset-aware deltas
+instead of summing raw cumulative values. The same reason attribute can be used
+to group overall-duration histograms in either delivery mode.
+
+For individual decisions, the direct exporter retains root events in
+`OTELTraces.Events`:
+
+```kql
+OTELTraces
+| where StartTime > ago(1h) and SpanName == "kusto.ingest"
+| mv-expand Event = Events
+| where tostring(Event.Name) == "kusto.ingest.route"
+| project TraceID, SpanID, DecisionTime = todatetime(Event.Timestamp),
+          Reason = tostring(Event.Attributes["kusto.ingest.route.reason"]),
+          SelectedKind = tostring(Event.Attributes["kusto.ingest.kind"])
+| order by TraceID asc, DecisionTime asc
+```
 
 These features provide measurements and query examples only, not dashboards,
 automatic tuning, alerts, or final-ingestion tracking.

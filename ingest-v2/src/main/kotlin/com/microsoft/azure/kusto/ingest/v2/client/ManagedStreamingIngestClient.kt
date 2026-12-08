@@ -24,6 +24,8 @@ import com.microsoft.azure.kusto.ingest.v2.source.LocalSource
 import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestAttemptPhase
 import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestFailureStage
 import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestRecorder
+import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestRouteReason
+import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestRouting
 import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestStage
 import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestTelemetryAttributes
 import kotlinx.coroutines.CoroutineScope
@@ -275,12 +277,14 @@ internal constructor(
         table: String,
         ingestRequestProperties: IngestRequestProperties?,
     ): ExtendedIngestResponse {
+        val routing = IngestRecorder.currentOutcome()?.routing
         if (
             shouldUseQueuedIngestByPolicy(
                 blobSource,
                 database,
                 table,
                 ingestRequestProperties,
+                routing,
             )
         ) {
             return invokeQueuedIngestionAsync(
@@ -304,6 +308,7 @@ internal constructor(
         table: String,
         props: IngestRequestProperties?,
     ): ExtendedIngestResponse {
+        val routing = IngestRecorder.currentOutcome()?.routing
         val stream =
             IngestRecorder.recordTiming(IngestStage.SOURCE_PREPARE) {
                 source.data()
@@ -322,12 +327,13 @@ internal constructor(
             }
 
         if (
-            shouldUseQueuedIngestBySize(streamSize) ||
+            shouldUseQueuedIngestBySize(streamSize, routing) ||
             shouldUseQueuedIngestByPolicy(
                 source,
                 database,
                 table,
                 props,
+                routing,
             )
         ) {
             return invokeQueuedIngestionAsync(database, table, source, props)
@@ -335,7 +341,10 @@ internal constructor(
         return invokeStreamingIngestionAsync(source, database, table, props)
     }
 
-    private fun shouldUseQueuedIngestBySize(size: Long): Boolean {
+    private fun shouldUseQueuedIngestBySize(
+        size: Long,
+        routing: IngestRouting?,
+    ): Boolean {
         val sizeThreshold =
             STREAMING_MAX_REQ_BODY_SIZE *
                 managedStreamingPolicy.dataSizeFactor
@@ -347,6 +356,8 @@ internal constructor(
                 size,
                 managedStreamingPolicy.dataSizeFactor,
             )
+            // Report the existing available()-based decision, not an exact source size.
+            routing?.select(IngestRouteReason.SIZE_THRESHOLD, IngestKind.QUEUED)
             return true
         }
         return false
@@ -364,6 +375,12 @@ internal constructor(
         val telemetryOutcome =
             com.microsoft.azure.kusto.ingest.v2.telemetry.IngestRecorder
                 .currentOutcome()
+        telemetryOutcome
+            ?.routing
+            ?.select(
+                IngestRouteReason.STREAMING_SELECTED,
+                IngestKind.STREAMING,
+            )
         val result =
             managedStreamingPolicy.retryPolicy.runWithRetry(
                 action = { attempt: UInt ->
@@ -445,6 +462,13 @@ internal constructor(
             lastException?.message,
         )
         telemetryOutcome?.fellBackToQueued = true
+        // A recovery route is recorded only after the streaming loop returns no result.
+        telemetryOutcome
+            ?.routing
+            ?.select(
+                IngestRouteReason.STREAMING_RECOVERY,
+                IngestKind.QUEUED,
+            )
         return IngestRecorder.withAttempt(IngestAttemptPhase.FALLBACK) {
             invokeQueuedIngestionAsync(database, table, source, props)
         }
@@ -515,6 +539,7 @@ internal constructor(
         database: String,
         table: String,
         props: IngestRequestProperties?,
+        routing: IngestRouting?,
     ): Boolean {
         if (
             managedStreamingPolicy.shouldDefaultToQueuedIngestion(
@@ -526,6 +551,10 @@ internal constructor(
         ) {
             logger.info(
                 "According to the ManagedStreamingPolicy ingest will fall back to queued ingestion.",
+            )
+            routing?.select(
+                IngestRouteReason.POLICY_SELECTED,
+                IngestKind.QUEUED,
             )
             return true
         }

@@ -129,7 +129,11 @@ internal object IngestRecorder {
             )
 
         telemetry.activeOperations.add(1, attrs)
-        val outcome = OutcomeAccumulator()
+        val routing = IngestRouting(span)
+        if (clientKind != IngestTelemetryAttributes.CLIENT_MANAGED_STREAMING) {
+            routing.select(IngestRouteReason.EXPLICIT_CLIENT, kind)
+        }
+        val outcome = OutcomeAccumulator(routing)
         // Nested attempts share this outer interval, including time between them.
         val t0 = System.nanoTime()
         var thrown: Exception? = null
@@ -186,6 +190,10 @@ internal object IngestRecorder {
                         effectiveKind.toAttr(),
                     )
                     .put(IngestTelemetryAttributes.OUTCOME, outcomeAttr)
+                    .put(
+                        IngestTelemetryAttributes.ROUTE_REASON,
+                        routing.reason.value,
+                    )
                     .apply {
                         if (
                             thrown != null &&
@@ -520,7 +528,7 @@ internal object IngestRecorder {
     }
 
     /** Mutable holder the inner block uses to report observed metrics. */
-    class OutcomeAccumulator {
+    class OutcomeAccumulator(val routing: IngestRouting? = null) {
         val timings = IngestTimings()
         var bytesSource: Long = -1
         var bytesCompressed: Long = -1

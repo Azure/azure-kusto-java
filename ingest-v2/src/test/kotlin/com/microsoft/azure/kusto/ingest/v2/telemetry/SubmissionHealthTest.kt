@@ -32,13 +32,21 @@ import io.opentelemetry.api.common.Attributes
 import io.opentelemetry.sdk.OpenTelemetrySdk
 import io.opentelemetry.sdk.metrics.SdkMeterProvider
 import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader
+import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter
+import io.opentelemetry.sdk.trace.SdkTracerProvider
+import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.CsvSource
+import org.junit.jupiter.params.provider.ValueSource
 import reactor.core.publisher.Mono
 import java.io.ByteArrayInputStream
 import java.net.InetSocketAddress
@@ -54,6 +62,7 @@ import kotlin.test.assertTrue
 
 class SubmissionHealthTest {
     private lateinit var reader: InMemoryMetricReader
+    private lateinit var spanExporter: InMemorySpanExporter
     private lateinit var sdk: OpenTelemetrySdk
     private lateinit var telemetry: IngestTelemetry
     private lateinit var apiClient: KustoBaseApiClient
@@ -72,8 +81,18 @@ class SubmissionHealthTest {
     @BeforeEach
     fun setup() {
         reader = InMemoryMetricReader.create()
+        spanExporter = InMemorySpanExporter.create()
         sdk =
             OpenTelemetrySdk.builder()
+                .setTracerProvider(
+                    SdkTracerProvider.builder()
+                        .addSpanProcessor(
+                            SimpleSpanProcessor.create(
+                                spanExporter,
+                            ),
+                        )
+                        .build(),
+                )
                 .setMeterProvider(
                     SdkMeterProvider.builder()
                         .registerMetricReader(reader)
@@ -180,6 +199,76 @@ class SubmissionHealthTest {
     private fun blob(name: String = "one.csv") =
         BlobSource("https://example.blob.core.windows.net/input/$name")
 
+    private fun assertRoute(
+        reason: String,
+        vararg decisions: Pair<String, String>,
+    ) {
+        assertEquals(
+            reason,
+            attributes()[IngestTelemetryAttributes.ROUTE_REASON],
+        )
+        val duration =
+            reader.collectAllMetrics()
+                .single { it.name == "kusto.ingest.duration" }
+                .histogramData
+                .points
+                .single()
+        assertEquals(1L, duration.count)
+        assertEquals(
+            reason,
+            duration.attributes[IngestTelemetryAttributes.ROUTE_REASON],
+        )
+        val spans = spanExporter.finishedSpanItems
+        val root = spans.single { it.name == "kusto.ingest" }
+        assertEquals(
+            reason,
+            root.attributes[IngestTelemetryAttributes.ROUTE_REASON],
+        )
+        val events = root.events.filter { it.name == "kusto.ingest.route" }
+        assertEquals(
+            decisions.toList(),
+            events.map {
+                it.attributes[IngestTelemetryAttributes.ROUTE_REASON] to
+                    it.attributes[IngestTelemetryAttributes.INGEST_KIND]
+            },
+        )
+        assertTrue(
+            spans.filter { it.spanId != root.spanId }
+                .all { child ->
+                    child.events.none {
+                        it.name == "kusto.ingest.route"
+                    }
+                },
+        )
+        val exported =
+            Json.parseToJsonElement(KustoSpanExporter.spanToJson(root))
+                .jsonObject
+        assertEquals(
+            reason,
+            exported["TraceAttributes"]!!
+                .jsonObject["kusto.ingest.route.reason"]!!
+                .jsonPrimitive
+                .content,
+        )
+        val exportedDecisions =
+            exported["Events"]!!
+                .jsonArray
+                .filter {
+                    it.jsonObject["Name"]!!.jsonPrimitive.content ==
+                        "kusto.ingest.route"
+                }
+                .map {
+                    val attrs = it.jsonObject["Attributes"]!!.jsonObject
+                    attrs["kusto.ingest.route.reason"]!!
+                        .jsonPrimitive
+                        .content to
+                        attrs["kusto.ingest.kind"]!!
+                            .jsonPrimitive
+                            .content
+                }
+        assertEquals(decisions.toList(), exportedDecisions)
+    }
+
     @Test
     fun `accepted multi source submission is counted once with blob dimensions`() =
         runBlocking {
@@ -208,6 +297,7 @@ class SubmissionHealthTest {
             )
             assertNull(attrs[IngestTelemetryAttributes.FAILURE_STAGE])
             assertEquals(0, uploads.get())
+            assertRoute("explicit_client", "explicit_client" to "queued")
         }
 
     @Test
@@ -228,6 +318,7 @@ class SubmissionHealthTest {
             attrs[IngestTelemetryAttributes.ERROR_CATEGORY],
         )
         assertEquals(0, requests.get())
+        assertRoute("explicit_client", "explicit_client" to "queued")
     }
 
     @Test
@@ -364,6 +455,7 @@ class SubmissionHealthTest {
             "validation",
             attrs[IngestTelemetryAttributes.FAILURE_STAGE],
         )
+        assertRoute("not_selected")
     }
 
     @Test
@@ -390,6 +482,7 @@ class SubmissionHealthTest {
                     telemetry = telemetry,
                 )
             managed.ingestAsync("", "", blob(), null)
+            assertRoute("policy_selected", "policy_selected" to "queued")
             val attrs = attributes()
             assertEquals(
                 "success",
@@ -479,6 +572,11 @@ class SubmissionHealthTest {
                     telemetry = telemetry,
                 )
             managed.ingestAsync("db", "table", blob(), null)
+            assertRoute(
+                "streaming_recovery",
+                "streaming_selected" to "streaming",
+                "streaming_recovery" to "queued",
+            )
             assertEquals(2, failures.get())
             assertEquals(
                 "success",
@@ -584,5 +682,109 @@ class SubmissionHealthTest {
         )
         assertEquals("timeout", attrs[IngestTelemetryAttributes.ERROR_CATEGORY])
         assertNull(attrs[IngestTelemetryAttributes.HTTP_STATUS])
+        assertRoute("explicit_client", "explicit_client" to "streaming")
+    }
+
+    @Test
+    fun `size routing retains observed reason on upload failure and short circuits policy`() {
+        val policyCalls = AtomicInteger()
+        val policy =
+            object :
+                ManagedStreamingPolicy by DefaultManagedStreamingPolicy() {
+                override fun shouldDefaultToQueuedIngestion(
+                    source: IngestionSource,
+                    database: String,
+                    table: String,
+                    props: IngestRequestProperties?,
+                ): Boolean {
+                    policyCalls.incrementAndGet()
+                    return false
+                }
+            }
+        // Only one byte exists; preserve the SDK's available()-based routing behavior.
+        val stream =
+            object : ByteArrayInputStream(byteArrayOf(1)) {
+                override fun available() = Int.MAX_VALUE
+            }
+        val managed =
+            ManagedStreamingIngestClient(
+                StreamingIngestClient(apiClient, telemetry = telemetry),
+                queued,
+                policy,
+                telemetry = telemetry,
+            )
+        val thrown =
+            assertThrows<IngestException> {
+                runBlocking {
+                    managed.ingestAsync(
+                        "db",
+                        "table",
+                        StreamSource(stream, Format.csv),
+                        null,
+                    )
+                }
+            }
+        assertSame(uploadFailure, thrown)
+        assertEquals(0, policyCalls.get())
+        assertEquals(1, uploads.get())
+        assertEquals(0, requests.get())
+        assertRoute("size_threshold", "size_threshold" to "queued")
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `successful streaming retains its selected reason even after a retry`(
+        retry: Boolean,
+    ) = runBlocking {
+        responseBody = "{}"
+        if (retry) tokenFailure = SocketTimeoutException("temporary")
+        val policy =
+            object :
+                ManagedStreamingPolicy by DefaultManagedStreamingPolicy() {
+                override val retryPolicy =
+                    SimpleRetryPolicy(
+                        Duration.ofMillis(1),
+                        totalRetries = 1,
+                    )
+
+                override fun streamingErrorCallback(
+                    source: IngestionSource,
+                    database: String,
+                    table: String,
+                    props: IngestRequestProperties?,
+                    failureDetails: ManagedStreamingRequestFailureDetails,
+                ) {
+                    tokenFailure = null
+                }
+            }
+        val managed =
+            ManagedStreamingIngestClient(
+                StreamingIngestClient(apiClient, telemetry = telemetry),
+                queued,
+                policy,
+                telemetry = telemetry,
+            )
+        // Blob exact size does not participate in the local available() check.
+        val source = blob().apply { blobExactSize = Long.MAX_VALUE }
+        managed.ingestAsync("db", "table", source, null)
+        assertEquals(
+            "streaming",
+            attributes()[IngestTelemetryAttributes.INGEST_KIND],
+        )
+        assertEquals("success", attributes()[IngestTelemetryAttributes.OUTCOME])
+        assertRoute("streaming_selected", "streaming_selected" to "streaming")
+        assertEquals(0, uploads.get())
+        val metrics = reader.collectAllMetrics()
+        assertTrue(
+            metrics.none {
+                it.name == "kusto.ingest.streaming_fallback.count"
+            },
+        )
+        assertEquals(
+            if (retry) 1L else 0L,
+            metrics.filter { it.name == "kusto.ingest.retry.count" }
+                .flatMap { it.longSumData.points }
+                .sumOf { it.value },
+        )
     }
 }
