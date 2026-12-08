@@ -96,12 +96,7 @@ public class IngestV2WithTelemetry {
                     + "(tables OTELMetrics, OTELTraces) on %s%n",
                     telemetryDb, engineEndpoint);
 
-            // Issue a few small ingestions so the dashboard tiles have something
-            // to show. Each call will:
-            //   - emit one kusto.ingest.count point (success or failure outcome)
-            //   - record kusto.ingest.duration, bytes.source / .compressed
-            //   - start a kusto.ingest span with child kusto.ingest.upload span
-            //   - if advisor is on, possibly emit a suggestion event on the span
+            // Generate real ingestion telemetry for analysis in the selected backend.
             for (int i = 0; i < 5; i++) {
                 ingestSampleCsv(client, database, table, i);
             }
@@ -111,7 +106,7 @@ public class IngestV2WithTelemetry {
             System.out.println("Waiting 65s for telemetry batchers to flush...");
             Thread.sleep(65_000);
 
-            System.out.println("Done. Open the sdk-telemetry dashboard to see the data.");
+            System.out.println("Done. Inspect your telemetry backend; see quickstart/DEMO.md for Kusto queries.");
 
         } catch (Exception e) {
             System.err.println("Error: " + e.getMessage());
@@ -142,7 +137,7 @@ public class IngestV2WithTelemetry {
                 //     client is already authenticating with. Use the 3-arg
                 //     overload below to point telemetry at a *different* cluster
                 //     (recommended in production so a primary-cluster outage
-                //     doesn't silence the dashboards used to diagnose it).
+                //     doesn't interrupt telemetry storage used to diagnose it).
                 builder.withTelemetryToKusto(telemetryDb);
 
                 // Equivalent explicit form (separate observability cluster):

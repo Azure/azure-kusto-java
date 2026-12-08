@@ -45,7 +45,7 @@ data class OperationRecord(
  * Suggestions are delivered via:
  * 1. SLF4J WARN logs (always available, no OTel needed)
  * 2. OTel span events on the current span (if present)
- * 3. `kusto.ingest.suggestion.count` counter for dashboard alerting
+ * 3. `kusto.ingest.suggestion.count` counter for customer monitoring
  *
  * Thread-safe — safe to call [record] from coroutine context.
  */
@@ -356,7 +356,7 @@ class IngestionAdvisor(
             )
         }
 
-        // 3. OTel counter — for dashboard alerting
+        // 3. OTel counter — for customer monitoring
         telemetry
             ?.suggestionCount
             ?.add(

@@ -23,11 +23,11 @@ import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Continuous ingestion load generator that populates the ADX telemetry
- * dashboard with realistic data over an extended period.
+ * Continuous ingestion load generator that exports SDK telemetry to ADX
+ * for query-based analysis over an extended period.
  *
  * <p>Each ingestion is sent through one of the three ingest-v2 clients in turn
- * (queued, streaming, managed streaming), so the dashboard shows all of them.
+ * (queued, streaming, managed streaming), so telemetry covers all of them.
  * Every client writes its own telemetry to OTELTraces / OTELMetrics in
  * {@code KUSTO_DB} on the same cluster.
  *
@@ -69,7 +69,7 @@ public class ContinuousIngestDemo {
                 "ENGINE_URL", dmUrl.replace("://ingest-", "://"));
 
         System.out.println("╔══════════════════════════════════════════════════════════╗");
-        System.out.println("║  Continuous Ingestion — ADX Dashboard Load Generator    ║");
+        System.out.println("║  Continuous Ingestion — SDK Telemetry Demo              ║");
         System.out.println("╠══════════════════════════════════════════════════════════╣");
         System.out.println("║  Cluster:   " + pad(dmUrl, 43) + "║");
         System.out.println("║  Database:  " + pad(database, 43) + "║");
@@ -132,12 +132,12 @@ public class ContinuousIngestDemo {
                             Format.csv
                     );
                     String kind = kinds[(totalOps.get() + totalErrors.get()) % kinds.length];
-                    // Deliberate failures populate the dashboard's error tiles.
+                    // Exercise failure diagnostics with a missing target table.
                     String target = RNG.nextDouble() < failureRate
                             ? table + "_DoesNotExist" : table;
                     ExtendedIngestResponse resp = clients.get(kind)
                             .ingestAsyncJava(database, target, source, null).get();
-                    System.out.printf("  ✓ %-9s → landed as %s (%.1f KB)%n",
+                    System.out.printf("  ✓ %-9s → submitted via %s (%.1f KB)%n",
                             kind, resp.getIngestionType(), csvBytes.length / 1024.0);
                     totalOps.incrementAndGet();
                 } catch (Exception e) {
@@ -170,7 +170,7 @@ public class ContinuousIngestDemo {
                 batchNum, totalOps.get() + totalErrors.get(), totalOps.get(), totalErrors.get());
         System.out.printf("  Total bytes ingested: %.2f MB%n",
                 totalBytesIngested / (1024.0 * 1024.0));
-        System.out.println("  Dashboard should now show populated charts.");
+        System.out.println("  Query exported telemetry using the examples in quickstart/DEMO.md.");
         System.out.println("════════════════════════════════════════════════════════════");
     }
 

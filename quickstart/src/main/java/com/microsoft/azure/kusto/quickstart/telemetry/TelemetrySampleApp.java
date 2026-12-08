@@ -56,29 +56,20 @@ import java.time.Duration;
  *   -Dexec.mainClass="com.microsoft.azure.kusto.quickstart.telemetry.TelemetrySampleApp"
  * </pre>
  *
- * <h3>Mode 2: With Azure Data Explorer + Grafana</h3>
- * Telemetry flows: App → OTel Collector → ADX tables → Grafana (ADX datasource).
+ * <h3>Mode 2: With your OpenTelemetry pipeline</h3>
+ * Send telemetry to your existing OTLP gRPC receiver at localhost:4317.
+ * Configure that receiver's exporters for your chosen telemetry backend.
  * <pre>
- * # 1. Create OTel tables in your ADX cluster (run once):
- * #    Execute quickstart/setup-otel-tables.kql in Kusto Web Explorer
- *
- * # 2. Start OTel Collector + Grafana:
- * docker compose -f quickstart/docker-compose-telemetry.yml up -d
- *
- * # 3. Run with OTLP export:
+ * # With your OTLP receiver already running:
  * export OTEL_EXPORTER=otlp
  * mvn -pl quickstart exec:java \
  *   -Dexec.mainClass="com.microsoft.azure.kusto.quickstart.telemetry.TelemetrySampleApp"
- *
- * # 4. Open Grafana at http://localhost:3000 (admin/admin)
- * #    Use Azure Data Explorer datasource with KQL queries from
- * #    quickstart/dashboard-queries.kql
  * </pre>
  *
- * <h2>Dashboard queries</h2>
- * See {@code quickstart/dashboard-queries.kql} for 12 pre-built KQL panels
- * covering throughput, latency, compression, wasted bytes, fallback rate,
- * advisor suggestions, batch size, and trace exploration.
+ * <h2>Querying telemetry in Kusto</h2>
+ * See {@code quickstart/DEMO.md} for direct-to-Kusto export setup and query
+ * examples. OTLP export alone does not store telemetry in Kusto; your
+ * pipeline must provide that destination.
  */
 public class TelemetrySampleApp {
 
@@ -103,7 +94,7 @@ public class TelemetrySampleApp {
         // without any external infrastructure.
         //
         // Set OTEL_EXPORTER=otlp to switch to OTLP gRPC (localhost:4317)
-        // for Grafana/OTel Collector.
+        // for your existing OpenTelemetry receiver.
         OpenTelemetrySdk openTelemetry = useOtlp
                 ? createOtlpOpenTelemetry()
                 : createLoggingOpenTelemetry();

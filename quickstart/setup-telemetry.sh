@@ -41,5 +41,5 @@ mvn -q -pl quickstart exec:java \
     -Dexec.mainClass="com.microsoft.azure.kusto.quickstart.telemetry.VerifyTelemetryData"
 
 echo
-echo "Done. Import quickstart/adx-dashboard-telemetry.json at"
-echo "https://dataexplorer.azure.com/dashboards (New dashboard > Import from file)."
+echo "Done. See quickstart/DEMO.md for KQL queries and stored-function usage."
+echo "Current telemetry semantics and examples: ingest-v2/README-telemetry.md."

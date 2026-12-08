@@ -7,8 +7,8 @@ import io.opentelemetry.api.OpenTelemetry
 
 /**
  * Names of the ADX tables that the direct-to-Kusto exporters write to. Defaults
- * match the official ADX OpenTelemetry Connector schema so the same dashboard
- * works whether you use this SDK exporter or the official connector.
+ * match the official ADX OpenTelemetry Connector table schema for consistent
+ * querying of SDK-exported telemetry.
  */
 data class TelemetryTables(
     val tracesTable: String = "OTELTraces",

@@ -244,7 +244,7 @@ abstract class BaseIngestClientBuilder<T : BaseIngestClientBuilder<T>> {
      * **Caveat:** this writes telemetry into the same cluster the SDK is
      * ingesting into. For production we recommend the full overload with a
      * dedicated observability cluster so a primary-cluster outage doesn't
-     * silence the dashboards used to diagnose it.
+     * interrupt telemetry storage used to diagnose it.
      */
     fun withTelemetryToKusto(database: String): T {
         val cred =

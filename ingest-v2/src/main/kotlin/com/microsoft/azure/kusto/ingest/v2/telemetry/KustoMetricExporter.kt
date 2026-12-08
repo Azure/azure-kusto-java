@@ -59,7 +59,7 @@ internal class KustoMetricExporter(
         }
 
     // Delta for counters and histograms: each row holds only what happened in
-    // that export interval, so dashboards can simply sum() rows over time and
+    // that export interval, so queries can simply sum() rows over time and
     // values stay correct across process restarts. Up-down counters (e.g.
     // active operations) stay cumulative, as recommended by OpenTelemetry.
     override fun getAggregationTemporality(

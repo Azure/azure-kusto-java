@@ -30,7 +30,7 @@ internal object OwnedTelemetryFactory {
     private val logger =
         LoggerFactory.getLogger(OwnedTelemetryFactory::class.java)
 
-    /** Marks the resource so dashboards can filter SDK-emitted telemetry. */
+    /** Marks the resource so queries can filter SDK-emitted telemetry. */
     private const val SERVICE_NAME = "kusto-ingest-v2"
 
     /**

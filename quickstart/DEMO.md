@@ -1,4 +1,4 @@
-# Demo: ingest-v2 telemetry in an Azure Data Explorer dashboard
+# Demo: query ingest-v2 telemetry in Azure Data Explorer
 
 What you get:
 
@@ -6,7 +6,7 @@ What you get:
   clients: **queued**, **streaming** and **managed streaming**.
 - The same app writing **its own telemetry** (one trace row per ingest call,
   plus metrics) into ADX — no collector, agent or Grafana needed.
-- A ready-made ADX dashboard (4 pages, 19 tiles) on top of that data.
+- KQL queries and existing PoC stored functions to inspect the exported data.
 
 Turning it on in your own code is one builder line:
 
@@ -70,14 +70,16 @@ mvn -q -pl quickstart exec:java \
   -Dexec.mainClass=com.microsoft.azure.kusto.quickstart.telemetry.ContinuousIngestDemo
 ```
 
-Each line of output shows which client was used and how the data actually
-landed, e.g. `managed → landed as STREAMING`. `FAILURE_RATE` sends that share
-of calls to a table that doesn't exist, so the error tiles have something to
-show.
+Each line of output shows which client was used and the submission path,
+e.g. `managed → submitted via STREAMING`. Queued submission success does not
+confirm final ingestion. `FAILURE_RATE` sends that share of calls to a table
+that doesn't exist to exercise failure diagnostics; queued failures may occur
+after SDK submission and are outside this telemetry's scope.
 
 ## 3. Check the data arrived
 
-About 20–40 seconds after the first ingest:
+Once telemetry has been exported and ingested (allow for both the export
+interval and Kusto batching):
 
 ```kql
 OTELTraces
@@ -86,30 +88,11 @@ OTELTraces
                                Outcome = tostring(TraceAttributes["kusto.ingest.outcome"])
 ```
 
-`Calls` should match the number of ingestions the demo printed — each call is
-recorded exactly once. Or run `VerifyTelemetryData` (same `mvn exec:java`
-pattern) for a printed summary.
+Each logical call is recorded once at SDK level. Export is best-effort, so
+the rows available in Kusto may not include every call. Or run
+`VerifyTelemetryData` (same `mvn exec:java` pattern) for a printed summary.
 
-## 4. Import the dashboard
-
-https://dataexplorer.azure.com/dashboards → **New dashboard** → **Import
-dashboard from file** → pick
-[`adx-dashboard-telemetry.json`](adx-dashboard-telemetry.json) → **Create**.
-
-The file points at `sdkse2etestppe.westus2` / `e2e`. For another cluster,
-change the data source in the dashboard (**Data sources** → edit), or edit
-`clusterUri` / `database` in the JSON before importing.
-
-| Page | Tiles |
-| --- | --- |
-| Overview | Ingestions, success rate, P95 latency, MB sent; calls/min and P50/P95 latency by kind; kind split; per-table summary |
-| Reliability | Failures by error type; retries and fallbacks to queued; error breakdown; recent failures |
-| Cost & Advisor | MB/min by kind; average payload size; blob upload time; bytes wasted on failed streaming attempts; advisor suggestions |
-| Traces | Every recent call (kind, outcome, duration, size, retries, fallback, operation id); inner calls made by managed streaming |
-
-Every tile's KQL is also in [`dashboard-queries.kql`](dashboard-queries.kql).
-
-## 5. Query from the cluster (no dashboard)
+## 4. Query from the cluster
 
 Kusto doesn't support custom `.show` commands, so
 [`ingest-stats-functions.kql`](ingest-stats-functions.kql) adds
@@ -125,33 +108,28 @@ you can run in any query window:
 
 All parameters are optional; the values shown are the defaults.
 
+These are existing PoC helpers, not a new `IngestionInsights` API. Their
+outcome and byte calculations still need review before production use.
+For current signal semantics and query examples, use the
+[customer telemetry guide](../ingest-v2/README-telemetry.md).
+
 ---
 
 ## What is recorded
 
-**One trace row per ingest call** (`OTELTraces`, `SpanName == "kusto.ingest"`),
-with these keys in `TraceAttributes`:
+The [customer telemetry guide](../ingest-v2/README-telemetry.md) documents
+logical-call outcomes (`success`, `failure`, `cancelled`), submission latency,
+stage/recovery timing, routing decisions and concurrency.
 
-| Key | Meaning |
-| --- | --- |
-| `kusto.database`, `kusto.table` | Target |
-| `kusto.ingest.kind` | How the data actually went in: `streaming` or `queued` (managed streaming that fell back shows `queued`) |
-| `kusto.ingest.outcome` | `success` / `failure` |
-| `kusto.error.type`, `kusto.error.permanent` | On failure |
-| `kusto.ingest.retries` | Extra streaming attempts made by managed streaming |
-| `kusto.ingest.fallback_to_queued` | Managed streaming switched to queued |
-| `kusto.source.bytes`, `kusto.source.type`, `kusto.source.compression` | What was sent |
-| `kusto.ingest.operation_id` | Service operation id (queued only returns one when tracking is enabled) |
+**Traces** use `OTELTraces`; root calls have `SpanName == "kusto.ingest"`.
+Child spans share their root's `TraceID`.
 
-Managed streaming also writes one child row per inner attempt
-(`kusto.ingest.streaming` / `kusto.ingest.queued`), linked by `TraceID`.
-
-**Metrics** (`OTELMetrics`) are exported every `METRIC_EXPORT_SECONDS`
-(default 60s in the SDK). Each row holds the change since the previous export,
-so add them up with `sum()`. Histograms appear as `<name>_sum`, `_count`,
-`_min`, `_max`. Names: `kusto.ingest.count`, `.duration`, `.errors`,
-`.active_operations`, `.bytes.source`, `.bytes.wasted`, `.upload.duration`,
-`.suggestion.count`.
+**Metrics** use `OTELMetrics` and are exported every `METRIC_EXPORT_SECONDS`
+(default 15s in this demo, 60s in the SDK). Direct Kusto export uses delta
+counters and histograms, but cumulative active-operation snapshots. Histogram
+rows include `_sum`, `_count`, `_min`, `_max` and cumulative-bound `_bucket`
+rows. Follow the guide's aggregation examples rather than summing every
+metric or applying percentiles to histogram averages.
 
 **Advisor suggestions** are events on the trace rows
 (`Events[].Name == "kusto.advisor.suggestion"`), also logged as warnings.
@@ -171,4 +149,4 @@ so add them up with `sum()`. Histograms appear as `<name>_sum`, `_count`,
 | No rows after a minute | Check the batching policy from step 1; default delay is 5 minutes |
 | `Forbidden` | The `az login` user needs ingest rights on the database |
 | Streaming calls fail with "streaming ingestion is disabled" | Enable the streaming policy on the target table (step 1.3) |
-| Dashboard tiles empty | Widen the time range; check the data source points at your cluster/database |
+| Queries return no rows | Widen the time range; check the selected cluster/database and allow for export and ingestion delays |
