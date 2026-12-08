@@ -384,5 +384,130 @@ OTELTraces
 | order by TraceID asc, DecisionTime asc
 ```
 
+## Evaluating application concurrency
+
+This capability reuses existing metrics; it adds no concurrency instrument or
+automatic concurrency controller. Run ingestion calls normally with telemetry
+enabled, then vary **application-controlled parallelism** in separate comparable
+runs. Keep source sizes/formats, client kind, target, request shape and other
+configuration as consistent as possible. Record each run's parallelism and time
+window in your experiment notes; parallelism is not inferred from the metrics.
+
+| Existing signal | Interpretation |
+|---|---|
+| `kusto.ingest.active_operations` | Currently unfinished instrumented logical SDK calls |
+| `kusto.ingest.count` by outcome | Completed calls; derive successful submission calls/sec and failure/cancellation rates |
+| `kusto.ingest.duration` by outcome | Latency distribution; compare successful-call p50/p95/p99 separately from fast failures |
+| Failure stage/category/observed status | Diagnose terminal errors, including observed terminal HTTP 429 responses |
+| Stage/recovery timings | Locate additional time, including managed-streaming retries and explicit waits |
+| Client kind and route reason | Keep workload comparisons meaningful if routes differ |
+
+One logical call occupies one active slot from the recorded start until its
+body completes, fails or is cancelled. Nested streaming attempts and queued
+fallback share that slot, including time spent waiting for retries. Concurrent
+logical calls occupy independent slots; completing one must not clear another.
+Completion updates the same attribute series that start incremented, even if a
+managed call's final effective route changes to queued.
+
+The active metric is a **cumulative up/down sum representing current state**, not
+a monotonic call counter or a delta of work started in an interval. Do not sum
+its values across collection times. Do not calculate a rate from it.
+For managed streaming its `kusto.ingest.kind` label reflects the initial recorder
+kind, not the eventual route; use stable client/source/target dimensions when
+correlating it with completed-call metrics. It has no final-outcome or route-reason
+attribute, since those are not known when the call starts.
+
+Active calls are not CPU-active threads, upload-worker counts, a configured SDK
+limit, or Kusto's service backlog. Periodic collection can miss short-lived peaks;
+an observed zero does not mean no calls ran between exports. Incomplete calls
+appear in active state but have no completed count/duration sample yet. A crashed
+producer cannot export its final decrement; stale state is not evidence that work
+is still running.
+
+### Comparing runs
+
+For example, compare parallelism 5, 10 and 20 over steady-state windows, excluding
+warm-up and drain. If successful calls/sec plateaus while successful-call p95,
+terminal throttling or recovery time increases, lower parallelism may be worth
+testing. This is diagnostic evidence, not proof of a server capacity limit.
+Calls/sec is not rows/sec or bytes/sec; larger sources or multi-source requests
+can make call-rate comparisons misleading.
+
+In customer-managed OTel, derive completion rates using your backend's
+temporality-aware counter functions, and calculate latency percentiles from
+histogram distributions rather than averaging exported percentiles.
+Terminal HTTP 429 counts do **not** count every throttled attempt: recovered
+throttling can occur inside successful calls. Use recovery telemetry and traces
+as complementary evidence; hidden transport/storage retries remain unclassified.
+
+For the SDK-owned direct **delta** exporter, the following query reports
+completion rates for full one-minute export-time windows. Adjust the window to
+cover several configured export intervals; short windows can be uneven because
+observations are assigned to collection timestamps, not individual completions.
+Constrain the experiment to the same producers/workload in each run.
+
+```kql
+let Window = 1m;
+let WindowSeconds = 60.0;
+OTELMetrics
+| where Timestamp > ago(1h)
+| where MetricName == "kusto.ingest.count"
+| extend TimeWindow = bin(Timestamp, Window),
+         Outcome = tostring(MetricAttributes["kusto.ingest.outcome"]),
+         Status = tolong(MetricAttributes["http.response.status_code"]),
+         ClientKind = tostring(MetricAttributes["kusto.ingest.client_kind"]),
+         Db = tostring(MetricAttributes["kusto.database"]),
+         TargetTable = tostring(MetricAttributes["kusto.table"]),
+         SourceType = tostring(MetricAttributes["kusto.source.type"]),
+         Shape = tostring(MetricAttributes["kusto.ingest.submission_shape"])
+| where TimeWindow > bin(ago(1h), Window) and TimeWindow < bin(now(), Window)
+| summarize Completed = sum(MetricValue),
+            Successful = sumif(MetricValue, Outcome == "success"),
+            Failed = sumif(MetricValue, Outcome == "failure"),
+            Cancelled = sumif(MetricValue, Outcome == "cancelled"),
+            Terminal429 = sumif(MetricValue, Outcome == "failure" and Status == 429)
+    by TimeWindow, ClientKind, Db, TargetTable, SourceType, Shape
+| where Completed > 0
+| extend SuccessfulCallsPerSecond = Successful / WindowSeconds,
+         FailureFraction = Failed / Completed,
+         CancellationFraction = Cancelled / Completed,
+         Terminal429Fraction = Terminal429 / Completed
+| order by TimeWindow asc
+```
+
+Missing windows are not automatically zeros: there may have been no completions,
+no export, or an export failure. The denominator includes all completed logical
+calls, including cancellations. Use the earlier duration-bucket example for
+successful-call latency over matching dimensions/windows; no new duration metric
+is necessary.
+
+For active operations, inspect collection snapshots rather than summing over
+time. This query deliberately requires **one producer per telemetry destination
+or an additional filter that identifies a single producer**. The SDK-owned default
+resource does not guarantee a unique process/instance identity; grouping identical
+resource attributes cannot reliably separate multiple producers.
+
+```kql
+OTELMetrics
+| where Timestamp > ago(1h)
+| where MetricName == "kusto.ingest.active_operations"
+// Restrict to one producer before using this query.
+| extend ClientKind = tostring(MetricAttributes["kusto.ingest.client_kind"]),
+         Db = tostring(MetricAttributes["kusto.database"]),
+         TargetTable = tostring(MetricAttributes["kusto.table"]),
+         SourceType = tostring(MetricAttributes["kusto.source.type"]),
+         Shape = tostring(MetricAttributes["kusto.ingest.submission_shape"]),
+         InitialKind = tostring(MetricAttributes["kusto.ingest.kind"]),
+         Compression = tostring(MetricAttributes["kusto.source.compression"])
+| project Timestamp, ClientKind, Db, TargetTable, SourceType, Shape,
+          InitialKind, Compression, ActiveCalls = MetricValue
+| order by Timestamp asc
+```
+
+Each row is one exported attribute-series snapshot, not an experiment-wide
+concurrency peak. Customer-managed OTel can use unique resource identities and
+backend-aware last-value/freshness handling to combine distinct live producers;
+never blindly sum historical samples or mix stale instances.
+
 These features provide measurements and query examples only, not dashboards,
 automatic tuning, alerts, or final-ingestion tracking.

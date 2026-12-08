@@ -18,11 +18,13 @@ import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter
 import io.opentelemetry.sdk.trace.SdkTracerProvider
 import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
@@ -33,6 +35,7 @@ import java.time.ZoneId
 import java.time.ZoneOffset
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -96,6 +99,258 @@ class IngestRecorderTest {
         metrics.single { it.name == "kusto.ingest.count" }
             .longSumData
             .points
+
+    @Test
+    fun `overlapping calls independently release active slots on success failure and cancellation`() =
+        runBlocking {
+            withTimeout(10_000) {
+                val finishSuccess = CompletableDeferred<Unit>()
+                val finishFailure = CompletableDeferred<Unit>()
+                val neverFinish = CompletableDeferred<Unit>()
+                val original = IngestException("submission failed")
+                val success =
+                    launch(start = CoroutineStart.UNDISPATCHED) {
+                        record(IngestKind.QUEUED) {
+                            finishSuccess.await()
+                            response(IngestKind.QUEUED)
+                        }
+                    }
+                val failure =
+                    launch(start = CoroutineStart.UNDISPATCHED) {
+                        val thrown =
+                            runCatching {
+                                record(IngestKind.QUEUED) {
+                                    finishFailure.await()
+                                    throw original
+                                }
+                            }
+                                .exceptionOrNull()
+                        assertSame(original, thrown)
+                    }
+                val cancelled =
+                    launch(start = CoroutineStart.UNDISPATCHED) {
+                        record(IngestKind.QUEUED) {
+                            neverFinish.await()
+                        }
+                    }
+                fun active() =
+                    metricReader
+                        .collectAllMetrics()
+                        .single {
+                            it.name ==
+                                "kusto.ingest.active_operations"
+                        }
+                        .longSumData
+                        .points
+                        .single()
+                        .value
+
+                // All calls have the same dimensions: this is one shared active series.
+                assertEquals(3L, active())
+                assertTrue(
+                    metricReader.collectAllMetrics().none {
+                        it.name == "kusto.ingest.count" ||
+                            it.name == "kusto.ingest.duration"
+                    },
+                )
+                cancelled.cancelAndJoin()
+                assertEquals(2L, active())
+                finishFailure.complete(Unit)
+                failure.join()
+                assertEquals(1L, active())
+                finishSuccess.complete(Unit)
+                success.join()
+                assertEquals(0L, active())
+
+                val metrics = metricReader.collectAllMetrics()
+                val counts = countPoints(metrics)
+                assertEquals(
+                    mapOf(
+                        "success" to 1L,
+                        "failure" to 1L,
+                        "cancelled" to 1L,
+                    ),
+                    counts.associate {
+                        assertNotNull(
+                            it.attributes[
+                                IngestTelemetryAttributes
+                                    .OUTCOME,
+                            ],
+                        ) to it.value
+                    },
+                )
+                val durations =
+                    metrics.single {
+                        it.name == "kusto.ingest.duration"
+                    }
+                        .histogramData
+                        .points
+                assertEquals(
+                    counts.associate { it.attributes to it.value },
+                    durations.associate { it.attributes to it.count },
+                )
+                val roots =
+                    spanExporter.finishedSpanItems.filter {
+                        it.name == "kusto.ingest"
+                    }
+                assertEquals(3, roots.size)
+                assertEquals(3, roots.map { it.traceId }.toSet().size)
+            }
+        }
+
+    @Test
+    fun `managed retry and fallback retain one active slot alongside another call`() =
+        runBlocking {
+            withTimeout(10_000) {
+                val retryEntered = CompletableDeferred<Unit>()
+                val finishRetry = CompletableDeferred<Unit>()
+                val fallbackEntered = CompletableDeferred<Unit>()
+                val finishFallback = CompletableDeferred<Unit>()
+                val finishPeer = CompletableDeferred<Unit>()
+                val peer =
+                    launch(start = CoroutineStart.UNDISPATCHED) {
+                        record(IngestKind.QUEUED) {
+                            finishPeer.await()
+                            response(IngestKind.QUEUED)
+                        }
+                    }
+                val managed =
+                    launch(start = CoroutineStart.UNDISPATCHED) {
+                        IngestRecorder.record(
+                            telemetry,
+                            null,
+                            "kusto.ingest",
+                            IngestKind.STREAMING,
+                            "db",
+                            "t",
+                            null,
+                            clientKind =
+                            IngestTelemetryAttributes
+                                .CLIENT_MANAGED_STREAMING,
+                        ) { _, outcome ->
+                            SimpleRetryPolicy(
+                                Duration.ZERO,
+                                totalRetries = 1,
+                            )
+                                .runWithRetry(
+                                    action = { attempt ->
+                                        IngestRecorder
+                                            .withAttempt(
+                                                if (
+                                                    attempt ==
+                                                    1u
+                                                ) {
+                                                    IngestAttemptPhase
+                                                        .INITIAL
+                                                } else {
+                                                    IngestAttemptPhase
+                                                        .RETRY
+                                                },
+                                            ) {
+                                                record(
+                                                    IngestKind
+                                                        .STREAMING,
+                                                ) {
+                                                    if (
+                                                        attempt >
+                                                        1u
+                                                    ) {
+                                                        retryEntered
+                                                            .complete(
+                                                                Unit,
+                                                            )
+                                                        finishRetry
+                                                            .await()
+                                                    }
+                                                    throw IngestException(
+                                                        "retry",
+                                                    )
+                                                }
+                                            }
+                                    },
+                                    throwOnExhaustedRetries =
+                                    false,
+                                )
+                            outcome.fellBackToQueued = true
+                            IngestRecorder.withAttempt(
+                                IngestAttemptPhase.FALLBACK,
+                            ) {
+                                record(IngestKind.QUEUED) {
+                                    fallbackEntered.complete(Unit)
+                                    finishFallback.await()
+                                    response(IngestKind.QUEUED)
+                                }
+                            }
+                        }
+                    }
+                fun activeByClient() =
+                    metricReader
+                        .collectAllMetrics()
+                        .single {
+                            it.name ==
+                                "kusto.ingest.active_operations"
+                        }
+                        .longSumData
+                        .points
+                        .associate {
+                            assertNotNull(
+                                it.attributes[
+                                    IngestTelemetryAttributes
+                                        .CLIENT_KIND,
+                                ],
+                            ) to it.value
+                        }
+
+                retryEntered.await()
+                assertEquals(
+                    mapOf("queued" to 1L, "managed_streaming" to 1L),
+                    activeByClient(),
+                )
+                finishRetry.complete(Unit)
+                fallbackEntered.await()
+                assertEquals(
+                    mapOf("queued" to 1L, "managed_streaming" to 1L),
+                    activeByClient(),
+                )
+                finishFallback.complete(Unit)
+                managed.join()
+                assertEquals(
+                    mapOf("queued" to 1L, "managed_streaming" to 0L),
+                    activeByClient(),
+                )
+                finishPeer.complete(Unit)
+                peer.join()
+                assertEquals(
+                    mapOf("queued" to 0L, "managed_streaming" to 0L),
+                    activeByClient(),
+                )
+
+                val metrics = metricReader.collectAllMetrics()
+                val counts = countPoints(metrics)
+                assertEquals(2L, counts.sumOf { it.value })
+                assertTrue(
+                    counts.all {
+                        it.attributes[
+                            IngestTelemetryAttributes
+                                .OUTCOME,
+                        ] == "success" &&
+                            it.attributes[
+                                IngestTelemetryAttributes
+                                    .INGEST_KIND,
+                            ] == "queued"
+                    },
+                )
+                assertEquals(
+                    2L,
+                    metrics.single {
+                        it.name == "kusto.ingest.duration"
+                    }
+                        .histogramData
+                        .points
+                        .sumOf { it.count },
+                )
+            }
+        }
 
     @Test
     fun `shared stage timing separates retries and fallback without counting more calls`() {
