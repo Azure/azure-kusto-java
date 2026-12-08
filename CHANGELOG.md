@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [8.0.3] - 2026-12-08
 
 ### Fixed
-- ingest-v2: SAS tokens are removed from log messages, exception messages, exception causes and serialized exceptions (including JSON-escaped and URL-encoded forms).
+- ingest-v2: SAS tokens are removed from log messages and from exception and cause messages, including when exceptions are serialized (covers JSON-escaped and URL-encoded forms).
 
 ### Changed
 - ingest-v2: version bumped to `0.0.2-beta`.
