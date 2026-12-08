@@ -1,4 +1,4 @@
-// Kusto table setup for OpenTelemetry telemetry data
+// Kusto table setup for SDK ingestion telemetry data
 //
 // Schema follows the official Azure Data Explorer OTel Connector:
 //   https://learn.microsoft.com/en-us/azure/data-explorer/open-telemetry-connector

@@ -1,4 +1,4 @@
-package com.microsoft.azure.kusto.quickstart.telemetry;
+package com.microsoft.azure.kusto.demo.telemetry;
 
 import com.azure.identity.AzureCliCredentialBuilder;
 import com.microsoft.azure.kusto.data.Client;
@@ -12,8 +12,8 @@ import com.microsoft.azure.kusto.data.auth.ConnectionStringBuilder;
  *
  * <pre>
  * export ENGINE_URL=https://sdkse2etestppe.westus2.kusto.windows.net
- * mvn -pl quickstart exec:java \
- *   -Dexec.mainClass="com.microsoft.azure.kusto.quickstart.telemetry.VerifyTelemetryData"
+ * mvn -Pdemo -pl demo exec:java \
+ *   -Dexec.mainClass="com.microsoft.azure.kusto.demo.telemetry.VerifyTelemetryData"
  * </pre>
  */
 public class VerifyTelemetryData {

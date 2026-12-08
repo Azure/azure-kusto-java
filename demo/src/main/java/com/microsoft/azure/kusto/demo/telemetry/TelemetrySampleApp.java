@@ -1,4 +1,4 @@
-package com.microsoft.azure.kusto.quickstart.telemetry;
+package com.microsoft.azure.kusto.demo.telemetry;
 
 import com.azure.identity.AzureCliCredentialBuilder;
 import com.microsoft.azure.kusto.ingest.v2.builders.QueuedIngestClientBuilder;
@@ -52,8 +52,8 @@ import java.time.Duration;
  * Telemetry is printed to stdout via the OTel logging exporter.
  * <pre>
  * export DM_CONNECTION_STRING=https://ingest-mycluster.region.kusto.windows.net
- * mvn -pl quickstart exec:java \
- *   -Dexec.mainClass="com.microsoft.azure.kusto.quickstart.telemetry.TelemetrySampleApp"
+ * mvn -Pdemo -pl demo exec:java \
+ *   -Dexec.mainClass="com.microsoft.azure.kusto.demo.telemetry.TelemetrySampleApp"
  * </pre>
  *
  * <h3>Mode 2: With your OpenTelemetry pipeline</h3>
@@ -62,12 +62,12 @@ import java.time.Duration;
  * <pre>
  * # With your OTLP receiver already running:
  * export OTEL_EXPORTER=otlp
- * mvn -pl quickstart exec:java \
- *   -Dexec.mainClass="com.microsoft.azure.kusto.quickstart.telemetry.TelemetrySampleApp"
+ * mvn -Pdemo -pl demo exec:java \
+ *   -Dexec.mainClass="com.microsoft.azure.kusto.demo.telemetry.TelemetrySampleApp"
  * </pre>
  *
  * <h2>Querying telemetry in Kusto</h2>
- * See {@code quickstart/DEMO.md} for direct-to-Kusto export setup and query
+ * See {@code demo/README.md} for direct-to-Kusto export setup and query
  * examples. OTLP export alone does not store telemetry in Kusto; your
  * pipeline must provide that destination.
  */

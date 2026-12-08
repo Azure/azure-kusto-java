@@ -73,6 +73,14 @@
         <module>samples</module>
         <module>quickstart</module>
     </modules>
+    <profiles>
+        <profile>
+            <id>demo</id>
+            <modules>
+                <module>demo</module>
+            </modules>
+        </profile>
+    </profiles>
     <dependencyManagement>
         <dependencies>
             <dependency>

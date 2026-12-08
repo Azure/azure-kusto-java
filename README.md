@@ -50,6 +50,16 @@ mvn install
 - [Ingest a file](samples/README.md#file-ingestion-sample)
 - [Check status of an ingest operation](samples/README.md#query-table-status-sample)
 
+## Ingest-v2 telemetry feature development
+
+- [SDK telemetry guide](ingest-v2/README-telemetry.md): shipping behavior and instrument semantics.
+- [Insights functions](insights/README.md): shipping KQL and telemetry-table setup.
+- [Feature demos](demo/README.md): temporary runnable examples, scripts and experiments.
+
+The demo Maven module is opt-in: build it with
+`mvn -Pdemo -pl demo -am install -DskipTests`. Normal SDK builds do not include it.
+The existing `quickstart` and `samples` modules remain separate.
+
 ## Using A Proxy
 The SDK includes support for the built-in proxy system properties in java.
 For example, when the address of your proxy server is 1.2.3.4:8989, you can run:  

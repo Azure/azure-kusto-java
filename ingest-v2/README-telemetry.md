@@ -4,6 +4,15 @@ Customer guide to observing SDK submission health, latency, bottlenecks, routing
 and managed-streaming recovery through customer-managed OpenTelemetry or direct
 export to your Kusto environment.
 
+For query-based historical analysis, install the stored functions described in
+[`insights/README.md`](../insights/README.md), then run `IngestionInsights(1d)`
+for observed-call summaries or `IngestionFindings(1d)` for evidence-backed
+investigation suggestions. Those summaries use completed root spans and
+explicitly labeled trace latency, not this guide's monotonic duration histogram.
+Stage metrics have a separate direct-delta drill-down.
+The optional runnable demos live in [`demo/`](../demo/README.md), separately
+from the SDK and shipping insights functions.
+
 ## SDK submission latency
 
 When telemetry is enabled, `kusto.ingest.duration` is a histogram in **milliseconds**

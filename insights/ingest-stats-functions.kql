@@ -1,0 +1,264 @@
+// Install each .create-or-alter command separately, in this order, in the
+// database containing OTELTraces / OTELMetrics. Default table names are used.
+// No ingestion behavior, telemetry configuration or tuning policy is changed.
+//
+// Start here:
+//   IngestionInsights(1d)
+//   IngestionFindings(1d)
+//
+// Drill down:
+//   IngestCalls(1d)
+//   IngestFailures(1d)
+//   IngestRouting(1d)
+//   IngestStageTimings(1d)          // SDK-owned direct delta metrics only
+//   IngestTimeline(1d, 5m)
+//   IngestAdvisorSuggestions(1d)
+//
+// Trace functions describe observed completed logical calls, not every SDK call
+// or final queued-ingestion completion. Trace duration includes span overhead;
+// it is not the monotonic kusto.ingest.duration histogram measurement.
+// See README.md for sampling, export delay, scope and aggregation limitations.
+
+.create-or-alter function with (folder = "IngestTelemetry", docstring = "Observed completed logical SDK calls; deduplicated by trace and span ID")
+IngestCalls(lookback: timespan = 1d) {
+    let ValidWindow = assert(isnotnull(lookback) and lookback > 0s, "lookback must be greater than zero");
+    OTELTraces
+    | where ValidWindow and SpanName == "kusto.ingest"
+    | where EndTime > ago(lookback) and EndTime <= now()
+    | where isnotempty(TraceID) and isnotempty(SpanID)
+    | summarize arg_max(EndTime, *) by TraceID, SpanID
+    | extend a = TraceAttributes
+    | extend RawOutcome = tostring(a["kusto.ingest.outcome"]),
+             RawReason = tostring(a["kusto.ingest.route.reason"]),
+             RawKind = tostring(a["kusto.ingest.kind"]),
+             RawRetries = tolong(a["kusto.ingest.retries"]),
+             RawSourceBytes = tolong(a["kusto.source.bytes"])
+    | extend Outcome = iff(RawOutcome in ("success", "failure", "cancelled"), RawOutcome, "unknown"),
+             RouteReason = iff(RawReason in ("explicit_client", "streaming_selected", "size_threshold", "policy_selected", "streaming_recovery", "not_selected"), RawReason, "unknown")
+    | project StartedAt = StartTime, CompletedAt = EndTime, TraceID, SpanID,
+              Database = tostring(a["kusto.database"]),
+              Table = tostring(a["kusto.table"]),
+              ClientKind = iff(isempty(tostring(a["kusto.ingest.client_kind"])), "unknown", tostring(a["kusto.ingest.client_kind"])),
+              SourceType = tostring(a["kusto.source.type"]),
+              SubmissionShape = tostring(a["kusto.ingest.submission_shape"]),
+              Outcome, RouteReason,
+              Kind = case(RouteReason == "not_selected", "not_selected",
+                          RouteReason == "unknown", "unknown",
+                          RawKind in ("streaming", "queued"), RawKind, "unknown"),
+              TraceDurationMs = iff(EndTime >= StartTime, (EndTime - StartTime) / 1ms, real(null)),
+              Retries = iff(RawRetries >= 0, RawRetries, long(null)),
+              ReportedSourceBytes = iff(RawSourceBytes >= 0, RawSourceBytes, long(null)),
+              FailureStage = iff(Outcome == "failure", tostring(a["kusto.error.stage"]), ""),
+              ErrorCategory = iff(Outcome == "failure", tostring(a["kusto.error.category"]), ""),
+              ErrorType = iff(Outcome == "failure", tostring(a["kusto.error.type"]), ""),
+              LegacyPermanent = iff(Outcome == "failure", tobool(a["kusto.error.permanent"]), bool(null)),
+              HttpStatus = iff(Outcome == "failure", toint(a["http.response.status_code"]), int(null)),
+              Events
+}
+
+.create-or-alter function with (folder = "IngestTelemetry", docstring = "Measured summary of observed SDK calls; successful trace latency is separate from failure and cancellation")
+IngestionInsights(lookback: timespan = 1d) {
+    IngestCalls(lookback)
+    | summarize CompletedCalls = count(),
+                Succeeded = countif(Outcome == "success"),
+                Failed = countif(Outcome == "failure"),
+                Cancelled = countif(Outcome == "cancelled"),
+                UnknownOutcome = countif(Outcome == "unknown"),
+                SuccessfulLatencySamples = countif(Outcome == "success" and isnotnull(TraceDurationMs)),
+                SuccessfulAvgTraceMs = avgif(TraceDurationMs, Outcome == "success"),
+                SuccessfulP50TraceMs = percentile(iff(Outcome == "success", TraceDurationMs, real(null)), 50),
+                SuccessfulP95TraceMs = percentile(iff(Outcome == "success", TraceDurationMs, real(null)), 95),
+                SuccessfulP99TraceMs = percentile(iff(Outcome == "success", TraceDurationMs, real(null)), 99),
+                RetrySamples = countif(isnotnull(Retries)),
+                RetryAttempts = sum(Retries),
+                CallsWithRetries = countif(Retries > 0),
+                QueuedRecoveryCalls = countif(RouteReason == "streaming_recovery"),
+                SuccessfulQueuedRecoveryCalls = countif(RouteReason == "streaming_recovery" and Outcome == "success"),
+                StreamingSelectedCalls = countif(Kind == "streaming"),
+                QueuedSelectedCalls = countif(Kind == "queued"),
+                UnselectedCalls = countif(RouteReason == "not_selected"),
+                UnknownRoutingCalls = countif(RouteReason == "unknown" or Kind == "unknown"),
+                Terminal429Calls = countif(Outcome == "failure" and HttpStatus == 429),
+                FirstCompletion = min(CompletedAt),
+                LastCompletion = max(CompletedAt)
+        by Database, Table, ClientKind, SourceType, SubmissionShape
+    | extend FailurePct = 100.0 * Failed / CompletedCalls,
+             CancellationPct = 100.0 * Cancelled / CompletedCalls,
+             RetryAttempts = iff(RetrySamples > 0, RetryAttempts, long(null))
+    | order by CompletedCalls desc, Database asc, Table asc
+}
+
+.create-or-alter function with (folder = "IngestTelemetry", docstring = "Evidence-backed query findings, not automatic tuning or service health verdicts")
+IngestionFindings(lookback: timespan = 1d, minimumLatencySamples: long = 20, slowSuccessfulP95Ms: real = 10000.0) {
+    let ValidParameters =
+        assert(isnotnull(minimumLatencySamples) and minimumLatencySamples >= 1, "minimumLatencySamples must be at least one")
+        and assert(isfinite(slowSuccessfulP95Ms) and slowSuccessfulP95Ms > 0.0, "slowSuccessfulP95Ms must be finite and greater than zero");
+    let Summary = materialize(IngestionInsights(lookback) | where ValidParameters);
+    union
+        (Summary
+         | where Failed > 0
+         | extend FindingId = "submission_failures", Severity = "warning",
+                  Observation = "SDK submission failures were observed.",
+                  Evidence = bag_pack("failed", Failed, "completed", CompletedCalls, "failurePct", FailurePct),
+                  SuggestedAction = "Run IngestFailures for this target and client; inspect terminal stage, category and observed HTTP status before changing configuration."),
+        (Summary
+         | where Terminal429Calls > 0
+         | extend FindingId = "terminal_http_429", Severity = "warning",
+                  Observation = "Some logical calls ended with an observed HTTP 429 response.",
+                  Evidence = bag_pack("terminal429Calls", Terminal429Calls, "completed", CompletedCalls),
+                  SuggestedAction = "Inspect affected traces and recovery timing. Compare controlled parallelism runs; this count excludes throttling recovered inside successful calls and does not prove a capacity limit."),
+        (Summary
+         | where Cancelled > 0
+         | extend FindingId = "cancelled_calls", Severity = "info",
+                  Observation = "Caller-visible cancellations were observed, separately from failures.",
+                  Evidence = bag_pack("cancelled", Cancelled, "completed", CompletedCalls, "cancellationPct", CancellationPct),
+                  SuggestedAction = "Correlate with application cancellation, deadlines and shutdown. Expected cancellations do not imply an SDK or service fault."),
+        (Summary
+         | where CallsWithRetries > 0
+         | extend FindingId = "managed_retries", Severity = "info",
+                  Observation = "Managed-streaming retry attempts were observed.",
+                  Evidence = bag_pack("callsWithRetries", CallsWithRetries, "retryAttempts", RetryAttempts, "retrySamples", RetrySamples, "completed", CompletedCalls),
+                  SuggestedAction = "Inspect matching call traces and retry-phase groups in IngestStageTimings. Retry metadata does not enumerate hidden HTTP or storage retries."),
+        (Summary
+         | where QueuedRecoveryCalls > 0
+         | extend FindingId = "queued_recovery", Severity = "info",
+                  Observation = "Streaming calls selected queued recovery after unsuccessful streaming.",
+                  Evidence = bag_pack("queuedRecoveryCalls", QueuedRecoveryCalls, "successfulQueuedRecoveryCalls", SuccessfulQueuedRecoveryCalls),
+                  SuggestedAction = "Use IngestRouting and matching traces to inspect the transition. Size/policy routing is not recovery; queued submission success does not confirm final ingestion."),
+        (Summary
+         | where SuccessfulLatencySamples >= minimumLatencySamples and SuccessfulP95TraceMs > slowSuccessfulP95Ms
+         | extend FindingId = "slow_successful_calls", Severity = "warning",
+                  Observation = "Successful-call trace p95 exceeded the configured investigation threshold.",
+                  Evidence = bag_pack("successfulP95TraceMs", SuccessfulP95TraceMs, "thresholdMs", slowSuccessfulP95Ms, "successfulLatencySamples", SuccessfulLatencySamples, "minimumLatencySamples", minimumLatencySamples),
+                  SuggestedAction = "Compare similar workloads and inspect IngestStageTimings and individual traces. Inclusive stage totals overlap; this finding does not identify a cause or prescribe a timeout."),
+        (Summary
+         | where SuccessfulLatencySamples > 0 and SuccessfulLatencySamples < minimumLatencySamples
+         | extend FindingId = "limited_latency_sample", Severity = "info",
+                  Observation = "Too few successful latency samples for the configured slow-call finding.",
+                  Evidence = bag_pack("successfulLatencySamples", SuccessfulLatencySamples, "minimumLatencySamples", minimumLatencySamples),
+                  SuggestedAction = "Collect more comparable calls or widen the lookback. The summary percentile is descriptive, not sufficient evidence for tuning."),
+        (Summary
+         | where UnknownOutcome > 0 or UnknownRoutingCalls > 0 or RetrySamples < CompletedCalls or ClientKind == "unknown"
+         | extend FindingId = "incomplete_call_metadata", Severity = "warning",
+                  Observation = "Some root spans lack recognized outcome, routing, client or retry metadata.",
+                  Evidence = bag_pack("unknownOutcome", UnknownOutcome, "unknownRoutingCalls", UnknownRoutingCalls, "retrySamples", RetrySamples, "completed", CompletedCalls, "clientKind", ClientKind),
+                  SuggestedAction = "Check SDK version and exporter attribute retention. Missing outcomes are unknown, not successes; do not infer missing retry or route information."),
+        (Summary
+         | where SuccessfulLatencySamples < Succeeded
+         | extend FindingId = "invalid_trace_timing", Severity = "warning",
+                  Observation = "Some successful calls have missing or invalid span start timestamps.",
+                  Evidence = bag_pack("succeeded", Succeeded, "successfulLatencySamples", SuccessfulLatencySamples),
+                  SuggestedAction = "Inspect raw timestamps and exporter transformations. Invalid durations are excluded from latency statistics."),
+        (print Database = "", Table = "", ClientKind = "", SourceType = "", SubmissionShape = "",
+               FindingId = "no_observed_calls", Severity = "info",
+               Observation = "No completed logical SDK call spans were observed in the selected window.",
+               Evidence = bag_pack("lookback", tostring(lookback), "completed", 0),
+               SuggestedAction = "Check the selected telemetry database, export and batching delay, trace sampling and attribute/schema retention. No observed calls does not mean no application activity."
+         | where ValidParameters and toscalar(Summary | count) == 0)
+    | project Database, Table, ClientKind, SourceType, SubmissionShape,
+              FindingId, Severity, Observation, Evidence, SuggestedAction
+    | order by Severity desc, FindingId asc, Database asc, Table asc
+}
+
+.create-or-alter function with (folder = "IngestTelemetry", docstring = "Legacy per-kind summary; AvgMs/P95Ms use successful traces and TotalMB is reported source size, not transferred bytes")
+IngestStats(lookback: timespan = 1h) {
+    IngestCalls(lookback)
+    | summarize Calls = count(), Succeeded = countif(Outcome == "success"),
+                Failed = countif(Outcome == "failure"),
+                Cancelled = countif(Outcome == "cancelled"),
+                UnknownOutcome = countif(Outcome == "unknown"),
+                TotalMB = sum(ReportedSourceBytes) / 1048576.0,
+                SourceSizeSamples = countif(isnotnull(ReportedSourceBytes)),
+                AvgMs = avgif(TraceDurationMs, Outcome == "success"),
+                P95Ms = percentile(iff(Outcome == "success", TraceDurationMs, real(null)), 95),
+                Retries = sum(Retries), RetrySamples = countif(isnotnull(Retries)),
+                FallbacksToQueued = countif(RouteReason == "streaming_recovery"),
+                FirstCall = min(StartedAt), LastCall = max(StartedAt)
+        by Database, Table, Kind
+    | extend FailurePct = 100.0 * Failed / Calls,
+             TotalMB = iff(SourceSizeSamples > 0, TotalMB, real(null)),
+             Retries = iff(RetrySamples > 0, Retries, long(null))
+    | order by Calls desc
+}
+
+.create-or-alter function with (folder = "IngestTelemetry", docstring = "Observed terminal SDK failures with provenance and trace IDs")
+IngestFailures(lookback: timespan = 1h) {
+    IngestCalls(lookback)
+    | where Outcome == "failure"
+    | project Time = StartedAt, Database, Table, ClientKind, SourceType,
+              SubmissionShape, Kind, RouteReason, FailureStage, ErrorCategory,
+              ErrorType, Permanent = LegacyPermanent, HttpStatus, Retries,
+              FellBackToQueued = iff(RouteReason == "unknown", bool(null), RouteReason == "streaming_recovery"),
+              Bytes = ReportedSourceBytes, DurationMs = TraceDurationMs, TraceID, SpanID
+    | order by Time desc
+}
+
+.create-or-alter function with (folder = "IngestTelemetry", docstring = "Observed completed calls by completion-time bucket; missing buckets are not automatically zeros")
+IngestTimeline(lookback: timespan = 1h, step: timespan = 5m) {
+    let ValidStep = assert(isnotnull(step) and step > 0s, "step must be greater than zero");
+    IngestCalls(lookback)
+    | where ValidStep
+    | summarize Calls = count(),
+                Succeeded = countif(Outcome == "success"),
+                Failed = countif(Outcome == "failure"),
+                Cancelled = countif(Outcome == "cancelled"),
+                UnknownOutcome = countif(Outcome == "unknown"),
+                MB = sum(ReportedSourceBytes) / 1048576.0,
+                SourceSizeSamples = countif(isnotnull(ReportedSourceBytes))
+        by Time = bin(CompletedAt, step), Database, Table, ClientKind,
+           SourceType, SubmissionShape, Kind
+    | extend MB = iff(SourceSizeSamples > 0, MB, real(null))
+    | order by Time asc
+}
+
+.create-or-alter function with (folder = "IngestTelemetry", docstring = "Observed final route selections, not confirmations of successful requests")
+IngestRouting(lookback: timespan = 1d) {
+    IngestCalls(lookback)
+    | summarize Calls = count()
+        by Database, Table, ClientKind, SourceType, SubmissionShape,
+           Kind, RouteReason, Outcome
+    | order by Calls desc
+}
+
+// Only for current SDK-owned direct export: summary rows are delta in time.
+// External cumulative histogram rows require reset-aware delta conversion.
+// Each group is one accumulated inclusive stage total per logical call;
+// group counts are not attempt counts and overlapping stages must not be added.
+.create-or-alter function with (folder = "IngestTelemetry", docstring = "Inclusive per-call stage groups from SDK-owned delta metrics; independent export-time window")
+IngestStageTimings(lookback: timespan = 1d) {
+    let ValidWindow = assert(isnotnull(lookback) and lookback > 0s, "lookback must be greater than zero");
+    OTELMetrics
+    | where ValidWindow and Timestamp > ago(lookback) and Timestamp <= now() and MetricUnit == "ms"
+    | where MetricName in ("kusto.ingest.stage.duration_sum", "kusto.ingest.stage.duration_count",
+                           "kusto.ingest.upload.duration_sum", "kusto.ingest.upload.duration_count")
+    | extend a = MetricAttributes
+    | where isnotempty(tostring(a["kusto.ingest.stage"]))
+    | summarize SumRows = countif(MetricName endswith "_sum"),
+                CountRows = countif(MetricName endswith "_count"),
+                TotalGroupMs = sumif(MetricValue, MetricName endswith "_sum"),
+                CallsWithGroup = sumif(MetricValue, MetricName endswith "_count")
+        by Database = tostring(a["kusto.database"]), Table = tostring(a["kusto.table"]),
+           ClientKind = tostring(a["kusto.ingest.client_kind"]),
+           SourceType = tostring(a["kusto.source.type"]),
+           SubmissionShape = tostring(a["kusto.ingest.submission_shape"]),
+           Kind = tostring(a["kusto.ingest.kind"]), CallOutcome = tostring(a["kusto.ingest.outcome"]),
+           Stage = tostring(a["kusto.ingest.stage"]), Phase = tostring(a["kusto.ingest.attempt.phase"]),
+           StageKind = tostring(a["kusto.ingest.stage.kind"]), StageOutcome = tostring(a["kusto.ingest.stage.outcome"])
+    | extend TotalGroupMs = iff(SumRows > 0, TotalGroupMs, real(null)),
+             CallsWithGroup = iff(CountRows > 0, CallsWithGroup, real(null))
+    | extend MeanGroupMs = iff(CallsWithGroup > 0, TotalGroupMs / CallsWithGroup, real(null))
+    | project-away SumRows, CountRows
+    | order by TotalGroupMs desc
+}
+
+.create-or-alter function with (folder = "IngestTelemetry", docstring = "SDK advisor events attached to observed root calls; distinct from query-time findings")
+IngestAdvisorSuggestions(lookback: timespan = 1d) {
+    IngestCalls(lookback)
+    | mv-expand e = Events
+    | where tostring(e.Name) == "kusto.advisor.suggestion"
+    | extend Suggestion = tostring(e.Attributes["kusto.advisor.suggestion_id"]),
+             Message = tostring(e.Attributes["kusto.advisor.suggestion_message"])
+    | summarize Times = count(), LastSeen = max(CompletedAt)
+        by Database, Table, ClientKind, Suggestion, Message
+    | order by LastSeen desc
+}

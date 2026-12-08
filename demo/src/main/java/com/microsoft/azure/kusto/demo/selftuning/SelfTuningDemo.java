@@ -1,6 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-package com.microsoft.azure.kusto.quickstart.selftuning;
+package com.microsoft.azure.kusto.demo.selftuning;
 
 import com.azure.identity.AzureCliCredentialBuilder;
 import com.microsoft.azure.kusto.ingest.v2.builders.QueuedIngestClientBuilder;
@@ -32,9 +32,9 @@ import java.util.zip.GZIPOutputStream;
  * <p><b>Run:</b>
  * <pre>
  *   az login
- *   mvn -pl ingest-v2 install -DskipTests   # the quickstart module depends on the installed jar
- *   mvn -pl quickstart compile exec:java \
- *     -Dexec.mainClass=com.microsoft.azure.kusto.quickstart.selftuning.SelfTuningDemo
+ *   mvn -Pdemo -pl demo -am install -DskipTests
+ *   mvn -Pdemo -pl demo exec:java \
+ *     -Dexec.mainClass=com.microsoft.azure.kusto.demo.selftuning.SelfTuningDemo
  * </pre>
  *
  * <p>Optional env vars:

@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-package ingestv2;
+package com.microsoft.azure.kusto.demo.telemetry;
 
 import com.azure.core.credential.TokenCredential;
 import com.azure.identity.AzureCliCredentialBuilder;
@@ -60,8 +60,8 @@ import java.util.concurrent.TimeUnit;
  *
  * <h2>Run</h2>
  * <pre>
- * mvn -pl samples exec:java \
- *   -Dexec.mainClass="ingestv2.IngestV2WithTelemetry" \
+ * mvn -Pdemo -pl demo exec:java \
+ *   -Dexec.mainClass="com.microsoft.azure.kusto.demo.telemetry.IngestV2WithTelemetry" \
  *   -DclusterPath=https://&lt;cluster&gt;.&lt;region&gt;.kusto.windows.net \
  *   -DdbName=&lt;db&gt; -DtableName=&lt;table&gt; \
  *   -DtelemetryDb=sdk_telemetry       # database to write OTELMetrics/OTELTraces into
@@ -106,7 +106,7 @@ public class IngestV2WithTelemetry {
             System.out.println("Waiting 65s for telemetry batchers to flush...");
             Thread.sleep(65_000);
 
-            System.out.println("Done. Inspect your telemetry backend; see quickstart/DEMO.md for Kusto queries.");
+            System.out.println("Done. Inspect your telemetry backend; see insights/README.md for Kusto queries.");
 
         } catch (Exception e) {
             System.err.println("Error: " + e.getMessage());

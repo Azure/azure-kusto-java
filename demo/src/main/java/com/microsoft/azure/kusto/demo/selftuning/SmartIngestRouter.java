@@ -1,6 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-package com.microsoft.azure.kusto.quickstart.selftuning;
+package com.microsoft.azure.kusto.demo.selftuning;
 
 import com.microsoft.azure.kusto.ingest.v2.IngestV2Kt;
 import com.microsoft.azure.kusto.ingest.v2.client.QueuedIngestClient;
@@ -45,7 +45,7 @@ import java.util.zip.GZIPOutputStream;
  * via {@code logger.accept(...)} so leadership can see the SDK explaining
  * itself in real time.
  *
- * <p>This POC class is intentionally Java + standalone so it reads as a
+ * <p>This POC class is isolated in the optional demo module so it reads as a
  * design sketch for what we'd integrate into the real
  * {@code ManagedStreamingIngestClient} / {@code ManagedStreamingPolicy}
  * surface. Nothing here mutates the SDK; the same plumbing exists in the

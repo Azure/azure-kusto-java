@@ -18,9 +18,7 @@
 #  No OTel Collector, no Grafana, no Prometheus. Just Java + ADX.
 #
 #  ── Usage ───────────────────────────────────────────────────────────────────
-#    cd quickstart
-#    chmod +x lt-demo.sh
-#    ./lt-demo.sh                 # full interactive walkthrough
+#    bash demo/scripts/lt-demo.sh  # full interactive walkthrough, from repo root
 #
 #  ── Knobs (env vars) ──────────────────────────────────────────────────────────
 #    DM_CONNECTION_STRING   ingest- URL (default: team PPE cluster)
@@ -37,7 +35,7 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 # ── config / defaults ─────────────────────────────────────────────────────────
 DM_CONNECTION_STRING="${DM_CONNECTION_STRING:-https://ingest-sdkse2etestppe.westus2.kusto.windows.net}"
@@ -161,7 +159,7 @@ kql ".alter table OTELTraces  policy ingestionbatching '{\"MaximumBatchingTimeSp
 kql ".alter table OTELMetrics policy ingestionbatching '{\"MaximumBatchingTimeSpan\":\"00:00:30\",\"MaximumNumberOfItems\":100,\"MaximumRawDataSizeMB\":256}'"
 kql ".alter table ${KUSTO_TABLE} policy ingestionbatching '{\"MaximumBatchingTimeSpan\":\"00:00:30\",\"MaximumNumberOfItems\":100,\"MaximumRawDataSizeMB\":256}'"
 echo
-note "Full canonical file: quickstart/setup-otel-tables.kql"
+note "Full canonical file: insights/setup-otel-tables.kql"
 talk "Two telemetry tables + one workload table. The SDK exporter uses the normal"
 talk "queued/DM path, so the OTEL tables fill via batched ingestion — the batching"
 talk "tweak above just makes the demo feel live instead of waiting 5 minutes."
@@ -172,11 +170,9 @@ if [ "$SKIP_BUILD" = "1" ]; then
   title "Step 2 — Build (skipped: SKIP_BUILD=1)"
 else
   title "Step 2 — Build the SDK + demo"
-  talk "ingest-v2 must be installed to the local repo before quickstart can see it."
-  run "install ingest-v2" mvn -q -pl ingest-v2 clean install -DskipTests -f "$REPO_ROOT/pom.xml"; rc=$?
-  if [ "$DRY_RUN" != "1" ] && [ "$rc" -ne 0 ]; then err "ingest-v2 build failed"; exit 1; fi
-  run "compile quickstart" mvn -q -pl quickstart compile -f "$REPO_ROOT/pom.xml"; rc=$?
-  if [ "$DRY_RUN" != "1" ] && [ "$rc" -ne 0 ]; then err "quickstart build failed"; exit 1; fi
+  talk "The opt-in demo profile builds the demos and their SDK dependencies."
+  run "build demo" mvn -q -Pdemo -pl demo -am install -DskipTests -f "$REPO_ROOT/pom.xml"; rc=$?
+  if [ "$DRY_RUN" != "1" ] && [ "$rc" -ne 0 ]; then err "demo build failed"; exit 1; fi
   ok "Build complete"
 fi
 pause
@@ -193,11 +189,11 @@ if [ "$TRACK" = "B" ]; then
   pause
   export SELFTUNE_DM_URL="$DM_CONNECTION_STRING"
   export SELFTUNE_DB="$KUSTO_DB"
-  run "self-tuning demo" mvn -q -pl quickstart $EXEC_PLUGIN \
-      -Dexec.mainClass=com.microsoft.azure.kusto.quickstart.selftuning.SelfTuningDemo -f "$REPO_ROOT/pom.xml"
+  run "self-tuning demo" mvn -q -Pdemo -pl demo $EXEC_PLUGIN \
+      -Dexec.mainClass=com.microsoft.azure.kusto.demo.selftuning.SelfTuningDemo -f "$REPO_ROOT/pom.xml"
   echo
   ok "Track B complete — point the room at the SCOREBOARD + HEADLINE block above."
-  note "Full notes: quickstart/src/main/java/com/microsoft/azure/kusto/quickstart/selftuning/README.md"
+  note "Full notes: demo/selftuning/README.md"
   pause
 else
   # ── Track A: live telemetry → queries ───────────────────────────────────────
@@ -211,8 +207,8 @@ else
   say "Running for ${B}${DURATION_MINUTES} min${N}, a batch every ~${INTERVAL_SECONDS}s."
   pause
   export DM_CONNECTION_STRING KUSTO_DB KUSTO_TABLE DURATION_MINUTES INTERVAL_SECONDS
-  run "continuous ingest demo" mvn -q -pl quickstart $EXEC_PLUGIN \
-      -Dexec.mainClass=com.microsoft.azure.kusto.quickstart.telemetry.ContinuousIngestDemo -f "$REPO_ROOT/pom.xml"
+  run "continuous ingest demo" mvn -q -Pdemo -pl demo $EXEC_PLUGIN \
+      -Dexec.mainClass=com.microsoft.azure.kusto.demo.telemetry.ContinuousIngestDemo -f "$REPO_ROOT/pom.xml"
   echo
   ok "Load run complete (client.close() attempts a best-effort telemetry flush)"
   pause
@@ -228,23 +224,29 @@ else
     talk "I'll also run the bundled Java verifier (auto-creates OTEL tables + queries them)."
     pause
     export ENGINE_URL
-    run "verify telemetry" mvn -q -pl quickstart $EXEC_PLUGIN \
-        -Dexec.mainClass=com.microsoft.azure.kusto.quickstart.telemetry.VerifyTelemetryData -f "$REPO_ROOT/pom.xml"
+    run "verify telemetry" mvn -q -Pdemo -pl demo $EXEC_PLUGIN \
+        -Dexec.mainClass=com.microsoft.azure.kusto.demo.telemetry.VerifyTelemetryData -f "$REPO_ROOT/pom.xml"
   else
     note "VerifyTelemetryData targets db 'e2e' only — use the Web UI queries above for '${KUSTO_DB}'."
   fi
   pause
 
   # ── query-based analysis ──────────────────────────────────────────────────
-  title "Step 5 — Query ingestion activity"
-  say "Run each command in quickstart/ingest-stats-functions.kql once in"
-  say "${B}${ENGINE_URL}${N} / ${B}${KUSTO_DB}${N}, then call the existing PoC helpers:"
-  kql "IngestStats(1d)"
+  title "Step 5 — Get ingestion insights"
+  say "Run each command in insights/ingest-stats-functions.kql separately, in file order, in"
+  say "${B}${ENGINE_URL}${N} / ${B}${KUSTO_DB}${N}, then query summaries and evidence-backed findings:"
+  kql "IngestionInsights(1d)"
+  kql "IngestionFindings(1d)"
+  echo
+  say "Drill into the evidence:"
   kql "IngestFailures(1d)"
+  kql "IngestRouting(1d)"
+  kql "IngestStageTimings(1d)"
   kql "IngestTimeline(1d, 5m)"
   kql "IngestAdvisorSuggestions(1d)"
   echo
-  note "Helper limitations: quickstart/DEMO.md."
+  note "Trace latency, sample thresholds and export limitations: insights/README.md."
+  note "IngestStageTimings requires SDK-owned direct delta metrics; stage totals overlap."
   note "Current signal semantics and query examples: ingest-v2/README-telemetry.md."
   talk "These queries inspect exported SDK activity, not final queued-ingestion status."
   pause
@@ -272,7 +274,7 @@ kql "    .withTelemetryDisabled()   // or simply omit the telemetry calls"
 echo
 talk "Lifecycle: in mode 1 the SDK shuts the exporter down on client.close() and"
 talk "attempts a best-effort flush. In mode 2 the caller owns the lifecycle."
-say "Canonical, copy-paste sample: samples/src/main/java/ingestv2/IngestV2WithTelemetry.java"
+say "Copy-paste example: demo/src/main/java/com/microsoft/azure/kusto/demo/telemetry/IngestV2WithTelemetry.java"
 pause
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -282,16 +284,16 @@ say "  • SDK submission health, latency, stage/recovery timing, routing and ac
 say "  • KustoSpanExporter + KustoMetricExporter (direct-to-ADX, OTel Connector schema)."
 say "  • IngestionAdvisor S1-S8 (read-only suggestions via logs + span events + counter)."
 say "  • Builder methods: withTelemetryToKusto / withOpenTelemetry / withAdvisor / withTelemetryDisabled."
-say "  • Demos, KQL stored-function helpers, table setup, unit tests."
+say "  • Demos, queryable ingestion insights/findings, table setup, unit tests."
 echo
 say "${Y}Proposed next steps (graduation):${N}"
-say "  • Move CompressionAdvisor + SmartIngestRouter from quickstart POC into ingest-v2."
+say "  • Review the separate demo/selftuning experiment before considering SDK integration."
 say "  • Flip the advisor from read-only suggestions into an opt-in AUTO self-tuning"
 say "    policy:  .withSelfTuning(SelfTuningPolicy.AUTO)  (one-line opt-in)."
 say "  • Add a CHANGELOG entry for the telemetry feature (currently not listed)."
 echo
 hr
 ok "Demo complete."
-say "Files used:  quickstart/DEMO.md · setup-otel-tables.kql · ingest-stats-functions.kql"
+say "Files used:  demo/README.md · insights/setup-otel-tables.kql · insights/ingest-stats-functions.kql"
 say "Cleanup:     .drop table ${KUSTO_TABLE}  |  .clear table OTELTraces data  |  .clear table OTELMetrics data"
 echo

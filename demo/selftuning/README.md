@@ -4,6 +4,10 @@ A 5-minute, leadership-ready demo that shows the **measurable** value of
 self-tuning the Java ingest-v2 SDK. Runs against a real ADX cluster and
 prints a side-by-side A/B scoreboard.
 
+This is a branch-only experiment in the optional `demo` module, not SDK
+automatic tuning or the production `IngestionAdvisor`. Run Maven commands
+below from the repository root.
+
 ## What it shows
 
 | Feature | What it does | Why customers care |
@@ -33,31 +37,30 @@ Override any of these with `SELFTUNE_DM_URL`, `SELFTUNE_DB`, `SELFTUNE_TABLE`.
    .create table SelfTuningPocSink (Id:string, Value:string, Note:string)
    .alter table SelfTuningPocSink policy streamingingestion enable
    ```
-3. The `ingest-v2` jar is installed locally (the quickstart module pulls it
-   from the local Maven repo):
+3. Build the optional demo module and its SDK dependencies:
    ```bash
-   mvn -pl ingest-v2 install -DskipTests
+   mvn -Pdemo -pl demo -am install -DskipTests
    ```
 
 ## Run the live A/B
 
 ```bash
-mvn -pl quickstart compile exec:java \
-  -Dexec.mainClass=com.microsoft.azure.kusto.quickstart.selftuning.SelfTuningDemo
+mvn -Pdemo -pl demo exec:java \
+  -Dexec.mainClass=com.microsoft.azure.kusto.demo.selftuning.SelfTuningDemo
 ```
 
 For a clean leadership view, hide the per-decision logs:
 
 ```bash
-SELFTUNE_QUIET=1 mvn -pl quickstart compile exec:java \
-  -Dexec.mainClass=com.microsoft.azure.kusto.quickstart.selftuning.SelfTuningDemo
+SELFTUNE_QUIET=1 mvn -Pdemo -pl demo exec:java \
+  -Dexec.mainClass=com.microsoft.azure.kusto.demo.selftuning.SelfTuningDemo
 ```
 
 ## Rehearse offline (no cluster needed)
 
 ```bash
-SELFTUNE_DRY_RUN=1 mvn -pl quickstart compile exec:java \
-  -Dexec.mainClass=com.microsoft.azure.kusto.quickstart.selftuning.SelfTuningDemo
+SELFTUNE_DRY_RUN=1 mvn -Pdemo -pl demo exec:java \
+  -Dexec.mainClass=com.microsoft.azure.kusto.demo.selftuning.SelfTuningDemo
 ```
 
 In dry-run mode the routing/compression decisions and bytes-on-wire numbers
@@ -102,6 +105,8 @@ for the day.)
 
 ## Files in this package
 
+Java sources are under `demo/src/main/java/com/microsoft/azure/kusto/demo/selftuning/`.
+
 - `CompressionAdvisor.java` — magic-byte sniff + sample-based ratio estimator.
 - `SmartIngestRouter.java`  — the brain; wraps streaming + queued clients,
    per-table sliding window, fallback cooldown.
@@ -110,7 +115,7 @@ for the day.)
 
 ## How this would graduate into the SDK
 
-This POC lives in `quickstart` so it's standalone and easy to run. The
+This POC lives in the optional `demo` module so it's isolated and easy to run. The
 production integration would:
 
 1. Move `CompressionAdvisor` into `ingest-v2/.../telemetry/` next to

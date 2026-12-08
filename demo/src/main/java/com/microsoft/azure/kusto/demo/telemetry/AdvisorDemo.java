@@ -1,4 +1,4 @@
-package com.microsoft.azure.kusto.quickstart.telemetry;
+package com.microsoft.azure.kusto.demo.telemetry;
 
 import com.azure.identity.AzureCliCredentialBuilder;
 import com.microsoft.azure.kusto.ingest.v2.builders.QueuedIngestClientBuilder;
@@ -32,13 +32,13 @@ import java.time.Duration;
  * <pre>
  * # Direct-to-Kusto (DEFAULT — zero infrastructure, no collector needed):
  * export DM_CONNECTION_STRING=https://ingest-mycluster.region.kusto.windows.net
- * mvn -pl quickstart exec:java \
- *   -Dexec.mainClass="com.microsoft.azure.kusto.quickstart.telemetry.AdvisorDemo"
+ * mvn -Pdemo -pl demo exec:java \
+ *   -Dexec.mainClass="com.microsoft.azure.kusto.demo.telemetry.AdvisorDemo"
  *
  * # Console logging (for debugging):
  * export OTEL_EXPORTER=logging
- * mvn -pl quickstart exec:java \
- *   -Dexec.mainClass="com.microsoft.azure.kusto.quickstart.telemetry.AdvisorDemo"
+ * mvn -Pdemo -pl demo exec:java \
+ *   -Dexec.mainClass="com.microsoft.azure.kusto.demo.telemetry.AdvisorDemo"
  * </pre>
  */
 public class AdvisorDemo {

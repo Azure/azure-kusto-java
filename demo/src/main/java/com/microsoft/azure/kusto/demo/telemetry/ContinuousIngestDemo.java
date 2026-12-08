@@ -1,4 +1,4 @@
-package com.microsoft.azure.kusto.quickstart.telemetry;
+package com.microsoft.azure.kusto.demo.telemetry;
 
 import com.azure.identity.AzureCliCredentialBuilder;
 import com.microsoft.azure.kusto.ingest.v2.builders.ManagedStreamingIngestClientBuilder;
@@ -35,8 +35,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * export DM_CONNECTION_STRING=https://ingest-sdkse2etestppe.westus2.kusto.windows.net
  * export DURATION_MINUTES=5 INTERVAL_SECONDS=10   # optional
  * export FAILURE_RATE=0.1   # optional: share of ingestions sent to a missing table
- * mvn -pl quickstart exec:java \
- *   -Dexec.mainClass="com.microsoft.azure.kusto.quickstart.telemetry.ContinuousIngestDemo"
+ * mvn -Pdemo -pl demo exec:java \
+ *   -Dexec.mainClass="com.microsoft.azure.kusto.demo.telemetry.ContinuousIngestDemo"
  * </pre>
  */
 public class ContinuousIngestDemo {
@@ -170,7 +170,7 @@ public class ContinuousIngestDemo {
                 batchNum, totalOps.get() + totalErrors.get(), totalOps.get(), totalErrors.get());
         System.out.printf("  Total bytes ingested: %.2f MB%n",
                 totalBytesIngested / (1024.0 * 1024.0));
-        System.out.println("  Query exported telemetry using the examples in quickstart/DEMO.md.");
+        System.out.println("  Query exported telemetry using the examples in insights/README.md.");
         System.out.println("════════════════════════════════════════════════════════════");
     }
 

@@ -1,6 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-package com.microsoft.azure.kusto.quickstart.selftuning;
+package com.microsoft.azure.kusto.demo.selftuning;
 
 import com.microsoft.azure.kusto.ingest.v2.models.Format;
 
