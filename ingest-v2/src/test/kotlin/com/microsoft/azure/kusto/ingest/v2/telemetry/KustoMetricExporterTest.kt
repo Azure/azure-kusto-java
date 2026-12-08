@@ -22,6 +22,85 @@ import kotlin.test.assertTrue
 
 class KustoMetricExporterTest {
     @Test
+    fun `submission latency buckets retain thresholds and overflow in kusto`() {
+        val reader =
+            InMemoryMetricReader.builder()
+                .setAggregationTemporalitySelector(
+                    AggregationTemporalitySelector.deltaPreferred(),
+                )
+                .build()
+        val provider =
+            SdkMeterProvider.builder().registerMetricReader(reader).build()
+        OpenTelemetrySdk.builder().setMeterProvider(provider).build().use { sdk,
+            ->
+            val telemetry = IngestTelemetry.createOwned(sdk)
+            val attrs =
+                Attributes.builder()
+                    .put(IngestTelemetryAttributes.OUTCOME, "success")
+                    .put(
+                        IngestTelemetryAttributes.CLIENT_KIND,
+                        "managed_streaming",
+                    )
+                    .put(
+                        IngestTelemetryAttributes.INGEST_KIND,
+                        "queued",
+                    )
+                    .build()
+            listOf(500.0, 1_000.0, 15_000.0, 60_000.0, 300_001.0).forEach {
+                telemetry.ingestDuration.record(it, attrs)
+            }
+            val metric =
+                reader.collectAllMetrics().single {
+                    it.name == "kusto.ingest.duration"
+                }
+            val buckets =
+                KustoMetricExporter(mockk(), mockk(), "db")
+                    .metricToJsonRows(metric)
+                    .map { Json.parseToJsonElement(it).jsonObject }
+                    .filter {
+                        it.name() == "kusto.ingest.duration_bucket"
+                    }
+            fun atOrBelow(bound: String) =
+                buckets.single {
+                    it["MetricAttributes"]!!
+                        .jsonObject["le"]!!
+                        .jsonPrimitive
+                        .content == bound
+                }
+                    .value()
+
+            assertEquals(2.0, atOrBelow("1000.0"))
+            assertEquals(3.0, atOrBelow("30000.0"))
+            assertEquals(4.0, atOrBelow("60000.0"))
+            assertEquals(5.0, atOrBelow("+Inf"))
+            for (bucket in buckets) {
+                assertEquals("ms", bucket["MetricUnit"]!!.jsonPrimitive.content)
+                val exported = bucket["MetricAttributes"]!!.jsonObject
+                assertEquals(
+                    "success",
+                    exported["kusto.ingest.outcome"]!!.jsonPrimitive.content,
+                )
+                assertEquals(
+                    "managed_streaming",
+                    exported["kusto.ingest.client_kind"]!!
+                        .jsonPrimitive
+                        .content,
+                )
+                assertEquals(
+                    "queued",
+                    exported["kusto.ingest.kind"]!!.jsonPrimitive.content,
+                )
+                assertEquals(
+                    "delta",
+                    exported["otel.aggregation.temporality"]!!
+                        .jsonPrimitive
+                        .content,
+                )
+            }
+        }
+    }
+
+    @Test
     fun `histogram buckets preserve bounds totals attributes and delta intervals`() {
         val reader =
             InMemoryMetricReader.builder()

@@ -6,7 +6,10 @@ import io.opentelemetry.api.OpenTelemetry
 import io.opentelemetry.api.common.Attributes
 import io.opentelemetry.api.trace.StatusCode
 import io.opentelemetry.sdk.OpenTelemetrySdk
+import io.opentelemetry.sdk.metrics.Aggregation
+import io.opentelemetry.sdk.metrics.InstrumentSelector
 import io.opentelemetry.sdk.metrics.SdkMeterProvider
+import io.opentelemetry.sdk.metrics.View
 import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader
 import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter
 import io.opentelemetry.sdk.trace.SdkTracerProvider
@@ -107,6 +110,68 @@ class IngestTelemetryTest {
         assertTrue("kusto.ingest.count" in metricNames)
         assertTrue("kusto.ingest.duration" in metricNames)
         assertTrue("kusto.ingest.bytes.sent" in metricNames)
+    }
+
+    @Test
+    fun `duration histogram distinguishes slow calls and threshold equality`() {
+        listOf(500.0, 1_000.0, 15_000.0, 60_000.0, 300_001.0).forEach {
+            telemetry.ingestDuration.record(it)
+        }
+
+        val metric =
+            metricReader.collectAllMetrics().single {
+                it.name == "kusto.ingest.duration"
+            }
+        val point = metric.histogramData.points.single()
+        fun atOrBelow(bound: Double) =
+            point.counts.take(point.boundaries.indexOf(bound) + 1).sum()
+
+        assertEquals("ms", metric.unit)
+        assertEquals(5L, point.count)
+        assertEquals(2L, atOrBelow(1_000.0))
+        assertEquals(3L, atOrBelow(30_000.0))
+        assertEquals(4L, atOrBelow(60_000.0))
+        assertEquals(1L, point.counts.last())
+        assertEquals(point.count, point.counts.sum())
+    }
+
+    @Test
+    fun `customer duration view overrides sdk bucket advice`() {
+        val reader = InMemoryMetricReader.create()
+        val provider =
+            SdkMeterProvider.builder()
+                .registerMetricReader(reader)
+                .registerView(
+                    InstrumentSelector.builder()
+                        .setMeterName(
+                            "com.microsoft.azure.kusto.ingest.v2",
+                        )
+                        .setName("kusto.ingest.duration")
+                        .build(),
+                    View.builder()
+                        .setAggregation(
+                            Aggregation
+                                .explicitBucketHistogram(
+                                    listOf(1_234.0),
+                                ),
+                        )
+                        .build(),
+                )
+                .build()
+        OpenTelemetrySdk.builder().setMeterProvider(provider).build().use { sdk,
+            ->
+            val external = IngestTelemetry.create(sdk)
+            external.ingestDuration.record(1_234.0)
+            external.ingestDuration.record(1_235.0)
+            val point =
+                reader.collectAllMetrics()
+                    .single { it.name == "kusto.ingest.duration" }
+                    .histogramData
+                    .points
+                    .single()
+            assertEquals(listOf(1_234.0), point.boundaries)
+            assertEquals(listOf(1L, 1L), point.counts)
+        }
     }
 
     @Test

@@ -15,6 +15,7 @@ import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter
 import io.opentelemetry.sdk.trace.SdkTracerProvider
 import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -27,6 +28,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertSame
+import kotlin.test.assertTrue
 
 class IngestRecorderTest {
     private lateinit var spanExporter: InMemorySpanExporter
@@ -90,20 +92,37 @@ class IngestRecorderTest {
 
     @Test
     fun `nested calls are counted once and fallback reports the final kind`() {
+        var bodyElapsedMs = 0.0
+        val started = System.nanoTime()
         runBlocking {
             record(IngestKind.STREAMING) { outer ->
-                // Failed streaming attempt made on behalf of the outer call.
-                runCatching {
-                    record(IngestKind.STREAMING) {
-                        throw IngestException("throttled", isPermanent = false)
+                val bodyStarted = System.nanoTime()
+                repeat(2) {
+                    runCatching {
+                        record(IngestKind.STREAMING) {
+                            delay(20)
+                            throw IngestException(
+                                "throttled",
+                                isPermanent = false,
+                            )
+                        }
                     }
+                    delay(20)
                 }
                 outer.fellBackToQueued = true
-                record(IngestKind.QUEUED) { response(IngestKind.QUEUED) }
+                val result =
+                    record(IngestKind.QUEUED) {
+                        delay(20)
+                        response(IngestKind.QUEUED)
+                    }
+                bodyElapsedMs = (System.nanoTime() - bodyStarted) / 1_000_000.0
+                result
             }
         }
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000.0
 
-        val points = countPoints(metricReader.collectAllMetrics())
+        val metrics = metricReader.collectAllMetrics()
+        val points = countPoints(metrics)
         assertEquals(1, points.size)
         val point = points.single()
         assertEquals(1, point.value)
@@ -111,6 +130,16 @@ class IngestRecorderTest {
             IngestTelemetryAttributes.KIND_QUEUED,
             point.attributes[IngestTelemetryAttributes.INGEST_KIND],
         )
+        val duration =
+            metrics.single { it.name == "kusto.ingest.duration" }
+                .histogramData
+                .points
+                .single()
+        assertEquals(1L, duration.count)
+        assertEquals(point.attributes, duration.attributes)
+        // Includes both attempts, both retry waits and the queued fallback.
+        assertTrue(duration.sum >= bodyElapsedMs)
+        assertTrue(duration.sum <= elapsedMs)
 
         val spans = spanExporter.finishedSpanItems
         val root = spans.single { it.name == "kusto.ingest" }
@@ -147,6 +176,13 @@ class IngestRecorderTest {
                 .attributes[IngestTelemetryAttributes.OUTCOME],
         )
         val error = countPoints(metrics).single()
+        val duration =
+            metrics.single { it.name == "kusto.ingest.duration" }
+                .histogramData
+                .points
+                .single()
+        assertEquals(1L, duration.count)
+        assertEquals(error.attributes, duration.attributes)
         assertEquals(
             "IngestException",
             error.attributes[IngestTelemetryAttributes.ERROR_TYPE],
@@ -367,6 +403,13 @@ class IngestRecorderTest {
         val metrics = metricReader.collectAllMetrics()
         val attrs = countPoints(metrics).single().attributes
         assertEquals("cancelled", attrs[IngestTelemetryAttributes.OUTCOME])
+        val duration =
+            metrics.single { it.name == "kusto.ingest.duration" }
+                .histogramData
+                .points
+                .single()
+        assertEquals(1L, duration.count)
+        assertEquals(attrs, duration.attributes)
         assertNull(attrs[IngestTelemetryAttributes.ERROR_CATEGORY])
         assertEquals(
             0L,

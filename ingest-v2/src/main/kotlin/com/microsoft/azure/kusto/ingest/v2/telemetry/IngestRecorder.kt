@@ -44,6 +44,12 @@ import kotlin.coroutines.CoroutineContext
  * `kusto.ingest.kind` reports the effective submission path, while
  * `kusto.ingest.client_kind` retains the outer client's identity across
  * fallback. Queued success means submission accepted, not ingestion completed.
+ *
+ * Duration uses monotonic elapsed time around the recorded body, including
+ * source preparation, upload, submission and any in-call retry/fallback waits.
+ * It excludes application work or Java-future scheduling before recording,
+ * initial span/instrument setup, and metric/advisor processing after the body.
+ * Separate polling for final queued ingestion is not part of this interval.
  */
 internal object IngestRecorder {
     private val logger =
@@ -122,6 +128,7 @@ internal object IngestRecorder {
 
         telemetry.activeOperations.add(1, attrs)
         val outcome = OutcomeAccumulator()
+        // Nested attempts share this outer interval, including time between them.
         val t0 = System.nanoTime()
         var thrown: Exception? = null
         var result: T? = null

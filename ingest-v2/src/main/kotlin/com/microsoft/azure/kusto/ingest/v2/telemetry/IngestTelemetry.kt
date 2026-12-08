@@ -38,11 +38,19 @@ private constructor(
 
     // ── Operational metrics ─────────────────────────────────────────
 
-    /** SDK call duration, not queued ingestion completion latency. */
+    /**
+     * One duration per logical SDK call, including in-call retries and
+     * fallback, not queued ingestion completion latency. Bucket advice covers
+     * slow uploads beyond OTel's default 10-second bound; caller-configured
+     * Views take priority.
+     */
     val ingestDuration: DoubleHistogram =
         meter.histogramBuilder("kusto.ingest.duration")
             .setDescription("Ingestion SDK call duration")
             .setUnit("ms")
+            .setExplicitBucketBoundariesAdvice(
+                DURATION_BUCKET_BOUNDARIES_MS,
+            )
             .build()
 
     /** Logical SDK calls; queued success means submission accepted. */
@@ -188,6 +196,31 @@ private constructor(
 
         private const val INSTRUMENTATION_SCOPE =
             "com.microsoft.azure.kusto.ingest.v2"
+
+        // Retain the existing short-call boundaries and distinguish longer calls
+        // through five minutes. These are measurement ranges, not latency goals.
+        private val DURATION_BUCKET_BOUNDARIES_MS =
+            listOf(
+                0.0,
+                5.0,
+                10.0,
+                25.0,
+                50.0,
+                75.0,
+                100.0,
+                250.0,
+                500.0,
+                750.0,
+                1_000.0,
+                2_500.0,
+                5_000.0,
+                7_500.0,
+                10_000.0,
+                30_000.0,
+                60_000.0,
+                120_000.0,
+                300_000.0,
+            )
 
         /** Create from a specific [OpenTelemetry] instance. */
         fun create(openTelemetry: OpenTelemetry): IngestTelemetry {

@@ -36,3 +36,7 @@ If the server starts successfully, you'll see the following output:
 2024-12-04 14:32:45.682 [main] INFO  Application - Responding at http://0.0.0.0:8080
 ```
 
+## Ingestion telemetry
+
+See the [customer telemetry guide](README-telemetry.md) for SDK submission latency,
+histogram configuration, and OpenTelemetry/Kusto analysis examples.
