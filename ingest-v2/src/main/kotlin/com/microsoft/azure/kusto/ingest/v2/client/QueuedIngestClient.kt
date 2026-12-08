@@ -356,10 +356,11 @@ internal constructor(
             val decision = submitRetryPolicy.moveNext(retryNumber)
             if (!decision.shouldRetry) {
                 logger.error(
-                    "Queued ingestion submission to {}.{} failed after {} attempt(s)",
+                    "Queued ingestion submission to {}.{} failed after {} attempt(s): {}",
                     database,
                     table,
                     retryNumber,
+                    SasRedactor.redact(failure.error.message),
                 )
                 throw failure.error
             }
@@ -372,11 +373,12 @@ internal constructor(
                 )
             ) {
                 logger.error(
-                    "Queued ingestion submission to {}.{} was asked to retry after {}s, which exceeds the {}s limit",
+                    "Queued ingestion submission to {}.{} was asked to retry after {}s, which exceeds the {}s limit: {}",
                     database,
                     table,
                     retryAfter.seconds,
                     QUEUED_SUBMIT_MAX_RETRY_AFTER_SECONDS,
+                    SasRedactor.redact(failure.error.message),
                 )
                 throw failure.error
             }
@@ -457,6 +459,12 @@ internal constructor(
             )
         }
         if (e is IOException) {
+            logger.error(
+                "Queued ingestion submission to {}.{} failed after the request may have reached the service: {}",
+                database,
+                table,
+                SasRedactor.redact(e.message),
+            )
             return SubmitAttempt.Failed(
                 error =
                 IngestException(
@@ -471,6 +479,12 @@ internal constructor(
                 safeToResubmit = false,
             )
         }
+        logger.error(
+            "Queued ingestion submission to {}.{} failed: {}",
+            database,
+            table,
+            SasRedactor.redact(e.message),
+        )
         return SubmitAttempt.Failed(error = e, safeToResubmit = false)
     }
 
@@ -613,7 +627,23 @@ internal constructor(
                 )
             }
         } else {
-            if (response.status == HttpStatusCode.NotFound.value) {
+            // The raw text keeps the service's error details (incl. the
+            // OneApiError "@permanent" flag) that the typed decode drops.
+            val rawBody: String? =
+                try {
+                    response.response.bodyAsText().takeIf {
+                        it.isNotBlank()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+            val serviceError = parseServiceError(rawBody)
+            if (
+                response.status == HttpStatusCode.NotFound.value &&
+                serviceError == null
+            ) {
                 val message =
                     "Endpoint ${this.apiClient.dmUrl} not found. Please ensure that the " +
                         "target cluster is correct and reachable."
@@ -658,31 +688,44 @@ internal constructor(
                 } else {
                     "N/A"
                 }
-            // The raw text keeps the service's error details (incl. the
-            // OneApiError "@permanent" flag) that the typed decode drops.
-            val rawBody: String? =
-                try {
-                    response.response.bodyAsText().takeIf {
-                        it.isNotBlank()
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    null
-                }
-            val serviceError = parseServiceError(rawBody)
+            // A server error without the service's flag may come from a
+            // gateway after the DM already accepted the request.
+            val outcomeUnknown =
+                response.status >= 500 && serviceError?.permanent == null
+            val hasOperationId =
+                ingestResponseOperationId != "N/A" &&
+                    ingestResponseOperationId != UNKNOWN_OPERATION_ID
             val errorMessage =
                 buildSubmitFailureMessage(
                     database = database,
                     table = table,
                     status = response.status,
                     responseBody = rawBody ?: nonSuccessResponseBody,
-                    operationId = ingestResponseOperationId,
+                    operationId =
+                    if (outcomeUnknown && !hasOperationId) {
+                        UNKNOWN_OPERATION_ID
+                    } else {
+                        ingestResponseOperationId
+                    },
+                    note =
+                    if (outcomeUnknown) {
+                        "The service may have accepted the request; " +
+                            "resubmitting may ingest the data twice."
+                    } else {
+                        null
+                    },
                 )
-            logger.error(
-                "Queued ingestion failed with response: {}",
-                errorMessage,
-            )
+            // Failures that will be retried are logged by the retry loop,
+            // which reports the final outcome as an error.
+            val willRetry =
+                response.status == HttpStatusCode.TooManyRequests.value ||
+                    serviceError?.permanent == false
+            if (!willRetry) {
+                logger.error(
+                    "Queued ingestion failed with response: {}",
+                    errorMessage,
+                )
+            }
             val cause = bodyDecodeError ?: RuntimeException(errorMessage)
             if (serviceError?.permanent == false) {
                 throw IngestServiceException(
@@ -1096,7 +1139,9 @@ internal fun buildSubmitFailureMessage(
     status: Int,
     responseBody: Any?,
     operationId: String?,
+    note: String? = null,
 ): String =
     "Failed to submit Queued ingestion to $database.$table. " +
         "Status: $status, Body: ${SasRedactor.redact(responseBody)}. " +
+        (note?.let { "$it " } ?: "") +
         "OperationId ${operationId?.takeIf { it.isNotBlank() } ?: "N/A"}"

@@ -270,6 +270,54 @@ class QueuedSubmitRetryTest {
     }
 
     @Test
+    fun `unmarked gateway error reports an unknown outcome even with a JSON body`() {
+        val (engine, result) =
+            submit(Reply.Http(HttpStatusCode.BadGateway, "{}"), accepted)
+
+        assertEquals(1, engine.requestBodies.size)
+        val message = result.exceptionOrNull()!!.message!!
+        assertTrue(message.contains("ingest the data twice"), message)
+        assertTrue(message.endsWith("OperationId $UNKNOWN_OPERATION_ID"))
+
+        // A returned operation id is kept so the caller can check it.
+        val (_, withId) =
+            submit(
+                Reply.Http(
+                    HttpStatusCode.ServiceUnavailable,
+                    """{"ingestionOperationId":"op-9"}""",
+                ),
+            )
+        val idMessage = withId.exceptionOrNull()!!.message!!
+        assertTrue(idMessage.contains("ingest the data twice"), idMessage)
+        assertTrue(idMessage.endsWith("OperationId op-9"), idMessage)
+    }
+
+    @Test
+    fun `404 follows the service flag and keeps the endpoint hint otherwise`() {
+        val (retried, retriedResult) =
+            submit(
+                kustoError(HttpStatusCode.NotFound, permanent = false),
+                accepted,
+            )
+        assertEquals("op-1", retriedResult.getOrThrow())
+        assertEquals(2, retried.requestBodies.size)
+
+        val (_, permanentResult) =
+            submit(
+                kustoError(HttpStatusCode.NotFound, permanent = true),
+                accepted,
+            )
+        val permanent = permanentResult.exceptionOrNull() as IngestException
+        assertEquals(true, permanent.isPermanent)
+        assertTrue(permanent.message.contains("details"), permanent.message)
+
+        val (_, bareResult) = submit(Reply.Http(HttpStatusCode.NotFound))
+        val bare = bareResult.exceptionOrNull() as IngestException
+        assertTrue(bare.message.contains("not found"), bare.message)
+        assertEquals(404, bare.failureCode)
+    }
+
+    @Test
     fun `Retry-After accepts seconds and HTTP dates`() {
         val clock =
             Clock.fixed(
