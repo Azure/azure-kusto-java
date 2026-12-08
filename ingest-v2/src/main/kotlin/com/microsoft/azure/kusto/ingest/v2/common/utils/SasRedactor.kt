@@ -15,18 +15,21 @@ internal object SasRedactor {
     // Characters that terminate a URL query / SAS value inside free text
     private const val STOP_CHARS = """\s"'<>,)\]}`"""
 
-    // Query start: '?' or its JSON-escaped form \u003f. Slashes may be
-    // JSON-escaped as \/.
+    // Query of an http(s) URL (SAS tokens only travel in http(s) URLs; a
+    // fixed scheme also keeps the scan linear on long text). Query start:
+    // '?' or its JSON-escaped form \u003f. Slashes may be JSON-escaped as \/.
     private val urlQueryRegex =
         Regex(
-            """(?i)\b([a-z][a-z0-9+.\-]*:(?:\\?/){2}[^\s?#$STOP_CHARS]*?)(?:\?|\\u003f)[^$STOP_CHARS]+""",
+            """(?i)\b(https?:(?:\\?/){2}[^\s?#$STOP_CHARS]*?)(?:\?|\\u003f)[^$STOP_CHARS]+""",
         )
 
     // sig=, sig%3D and JSON-escaped sig\u003d. The value may contain JSON
     // escapes (\/, \u002b, ...) but ends at '&' or its escaped form \u0026.
+    // Letters of "sig" may also be percent- or JSON-escaped. Possessive, so
+    // long values do not overflow the stack.
     private val signatureRegex =
         Regex(
-            """(?i)(sig(?:=|%3D|\\u003d))(?:\\/|\\u00(?!26)[0-9a-f]{2}|[^&$STOP_CHARS\\])+""",
+            """(?i)((?:s|%[57]3|\\u00[57]3)(?:i|%[46]9|\\u00[46]9)(?:g|%[46]7|\\u00[46]7)(?:=|%3D|\\u003d))(?:\\/|\\u00(?!26)[0-9a-f]{2}|[^&$STOP_CHARS\\])++""",
         )
 
     fun redact(text: String?): String {
@@ -39,11 +42,13 @@ internal object SasRedactor {
 
     /**
      * Returns [throwable] itself when neither it nor anything reachable through
-     * its causes / suppressed exceptions carries a SAS. Otherwise returns a
-     * graph in which every exception that carries a SAS, or leads to one, is
-     * replaced by a redacted copy (original class name kept in toString, stack
-     * trace kept). Exceptions whose whole subgraph is clean are kept as the
-     * same instances. The whole graph is inspected; cycles are preserved.
+     * its causes / suppressed exceptions carries a SAS signature. URLs with
+     * other query strings do not count, so such exceptions keep their type.
+     * Otherwise returns a graph in which every exception that carries a SAS, or
+     * leads to one, is replaced by a redacted copy (original class name kept in
+     * toString, stack trace kept). Exceptions whose whole subgraph is clean are
+     * kept as the same instances. The whole graph is inspected; cycles are
+     * preserved.
      */
     fun redactThrowable(throwable: Throwable): Throwable {
         val causes = IdentityHashMap<Throwable, Throwable?>()
@@ -104,12 +109,11 @@ internal object SasRedactor {
         return copies.getValue(throwable)
     }
 
-    private fun containsSas(throwable: Throwable): Boolean {
-        val description = throwable.toString()
-        val message = throwable.message
-        return redact(description) != description ||
-            (message != null && redact(message) != message)
-    }
+    private fun containsSas(throwable: Throwable): Boolean =
+        signatureRegex.containsMatchIn(throwable.toString()) ||
+            throwable.message?.let {
+                signatureRegex.containsMatchIn(it)
+            } == true
 
     private class RedactedThrowable(
         private val originalClassName: String,

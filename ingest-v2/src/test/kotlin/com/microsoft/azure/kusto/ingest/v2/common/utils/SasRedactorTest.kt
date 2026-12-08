@@ -180,6 +180,54 @@ class SasRedactorTest {
         assertSame(redacted, redacted.cause!!.cause)
     }
 
+    @Test
+    fun `long signature values do not overflow the stack`() {
+        val longValue = "a".repeat(100_000)
+        assertEquals("sig=<redacted>", SasRedactor.redact("sig=$longValue"))
+        assertEquals(
+            "https://acc/${"p".repeat(100_000)}?<redacted>",
+            SasRedactor.redact(
+                "https://acc/${"p".repeat(100_000)}?sig=$longValue",
+            ),
+        )
+    }
+
+    @Test
+    fun `long text without urls is redacted in linear time`() {
+        val text = "a-".repeat(200_000)
+        val start = System.nanoTime()
+        assertEquals(text, SasRedactor.redact(text))
+        val elapsedMs = (System.nanoTime() - start) / 1_000_000
+        assertTrue(elapsedMs < 2_000, "took $elapsedMs ms")
+    }
+
+    @Test
+    fun `exceptions with a non-sas query keep their type`() {
+        val timeout =
+            java.net.SocketTimeoutException(
+                "Request timeout [url=https://cluster/v1/rest/ingest/db/t?streamFormat=Csv]",
+            )
+        val wrapper = RuntimeException("streaming failed", timeout)
+
+        assertSame(wrapper, SasRedactor.redactThrowable(wrapper))
+    }
+
+    @Test
+    fun `signatures with an escaped key are still redacted`() {
+        val encoded = RuntimeException("PUT https://acc/c?sv=1&%73ig=secret1")
+        val escaped = RuntimeException("PUT x \\u0073ig=secret2")
+        val upper = RuntimeException("PUT https://acc/c?\\u0053%49G=secret3")
+
+        listOf(encoded, escaped, upper).forEach {
+            val redacted = SasRedactor.redactThrowable(it)
+            assertNotSame(it, redacted)
+            assertFalse(
+                redacted.toString().contains("secret"),
+                redacted.toString(),
+            )
+        }
+    }
+
     private fun assertNoSas(t: Throwable) {
         val out = StringWriter()
         t.printStackTrace(PrintWriter(out))
