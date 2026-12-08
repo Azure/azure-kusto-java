@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- ingest-v2: SAS tokens are removed from log messages, exception messages, exception causes and serialized exceptions (including JSON-escaped and URL-encoded forms).
+
+### Changed
+- ingest-v2: text fields of `IngestException` and its subclasses hold redacted text.
+- ingest-v2: a queued submit whose response body cannot be decoded now throws `IngestException` instead of the raw decoding error. If the outcome is unknown, its message ends with `OperationId unknown`; `OperationId N/A` now means the service answered with no operation id.
+
 ## [8.0.2] - 2026-11-26
 
 ### Fixed
