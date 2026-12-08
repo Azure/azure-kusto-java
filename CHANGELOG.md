@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- ingest-v2: queued ingestion now retries submitting the request to the Data Management service (default: 3 attempts, 10 seconds apart, plus jitter; `Retry-After` is honoured up to 60 seconds). Only failures where the request was not accepted are retried: the connection could not be opened, HTTP 429, or a service error marked `@permanent: false`. Each retry resends the same request, so blobs are not uploaded again. Configure the retries with `withQueuedSubmitRetryPolicy(...)` on `QueuedIngestClientBuilder` or `ManagedStreamingIngestClientBuilder`, or pass `NoRetryPolicy` to turn them off.
+
+### Changed
+- ingest-v2: a failed queued submit now sets `IngestException.isPermanent` from the service's `@permanent` flag. Before, it was always `true`. Service errors marked transient throw `IngestServiceException`. Without the flag, 429 and 5xx are treated as not permanent. `failureCode` holds the HTTP status, and the message includes the raw error body (SAS removed).
+- ingest-v2: a network failure after the request may have reached the service (for example a read timeout) now throws `IngestException` saying the outcome is unknown and ending with `OperationId unknown`. It is not retried automatically, because resubmitting could ingest the data twice.
+- ingest-v2: `KustoBaseApiClient.api` is now `open`.
 ## [8.0.3] - 2026-12-08
 
 ### Fixed

@@ -4,9 +4,16 @@ package com.microsoft.azure.kusto.ingest.v2.client
 
 import com.microsoft.azure.kusto.ingest.v2.KustoBaseApiClient
 import com.microsoft.azure.kusto.ingest.v2.MAX_BLOBS_PER_BATCH
+import com.microsoft.azure.kusto.ingest.v2.QUEUED_SUBMIT_MAX_RETRY_AFTER_SECONDS
+import com.microsoft.azure.kusto.ingest.v2.QUEUED_SUBMIT_RETRY_INTERVAL_SECONDS
+import com.microsoft.azure.kusto.ingest.v2.QUEUED_SUBMIT_RETRY_JITTER_MS
+import com.microsoft.azure.kusto.ingest.v2.QUEUED_SUBMIT_RETRY_TOTAL_RETRIES
 import com.microsoft.azure.kusto.ingest.v2.common.ConfigurationCache
+import com.microsoft.azure.kusto.ingest.v2.common.IngestRetryPolicy
+import com.microsoft.azure.kusto.ingest.v2.common.SimpleRetryPolicy
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestClientException
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
+import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestServiceException
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestSizeLimitExceededException
 import com.microsoft.azure.kusto.ingest.v2.common.models.ExtendedIngestResponse
 import com.microsoft.azure.kusto.ingest.v2.common.models.IngestKind
@@ -26,6 +33,9 @@ import com.microsoft.azure.kusto.ingest.v2.source.BlobSource
 import com.microsoft.azure.kusto.ingest.v2.source.IngestionSource
 import com.microsoft.azure.kusto.ingest.v2.source.LocalSource
 import com.microsoft.azure.kusto.ingest.v2.uploader.IUploader
+import io.ktor.client.network.sockets.ConnectTimeoutException
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -33,12 +43,28 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.future.future
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
 import org.slf4j.LoggerFactory
+import java.io.IOException
 import java.net.ConnectException
+import java.net.UnknownHostException
+import java.net.http.HttpConnectTimeoutException
+import java.nio.channels.UnresolvedAddressException
 import java.time.Clock
 import java.time.Duration
 import java.time.OffsetDateTime
+import java.time.ZoneOffset
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
+import java.util.Locale
 import java.util.concurrent.CompletableFuture
+import kotlin.random.Random
 
 /**
  * Queued ingestion client for Azure Data Explorer (Kusto).
@@ -69,6 +95,8 @@ internal constructor(
     private val cachedConfiguration: ConfigurationCache,
     private val uploader: IUploader,
     private val shouldDisposeUploader: Boolean = false,
+    private val submitRetryPolicy: IngestRetryPolicy =
+        DEFAULT_QUEUED_SUBMIT_RETRY_POLICY,
 ) : MultiIngestClient {
     private val logger = LoggerFactory.getLogger(QueuedIngestClient::class.java)
 
@@ -292,19 +320,182 @@ internal constructor(
                 blobs = blobs,
                 properties = effectiveProperties,
             )
-        val response: HttpResponse<IngestResponse> =
-            this.apiClient.api.postQueuedIngest(
-                database = database,
-                table = table,
-                ingestRequest = ingestRequest,
-            )
-        val ingestResponse =
-            handleIngestResponse(
-                response = response,
-                database = database,
-                table = table,
-            )
+        val ingestResponse = submitWithRetries(database, table, ingestRequest)
         return ExtendedIngestResponse(ingestResponse, IngestKind.QUEUED)
+    }
+
+    /**
+     * Sends the ingest request to the Data Management service, retrying only
+     * when the service did not take the request: the connection could not be
+     * made, the service throttled (429), or the service explicitly reported a
+     * transient error (`@permanent: false`). Each retry resends the same
+     * request (same blobs and source ids); nothing is uploaded again.
+     *
+     * Failures where the request may already have been accepted (e.g. a timeout
+     * after sending) are not retried, since resubmitting could ingest the data
+     * twice.
+     */
+    private suspend fun submitWithRetries(
+        database: String,
+        table: String,
+        ingestRequest: IngestRequest,
+    ): IngestResponse {
+        var retryNumber = 0u
+        while (true) {
+            val failure =
+                when (
+                    val attempt =
+                        submitOnce(database, table, ingestRequest)
+                ) {
+                    is SubmitAttempt.Accepted -> return attempt.response
+                    is SubmitAttempt.Failed -> attempt
+                }
+            if (!failure.safeToResubmit) throw failure.error
+
+            retryNumber++
+            val decision = submitRetryPolicy.moveNext(retryNumber)
+            if (!decision.shouldRetry) {
+                logger.error(
+                    "Queued ingestion submission to {}.{} failed after {} attempt(s): {}",
+                    database,
+                    table,
+                    retryNumber,
+                    SasRedactor.redact(failure.error.message),
+                )
+                throw failure.error
+            }
+            val retryAfter = failure.retryAfter
+            if (
+                retryAfter != null &&
+                retryAfter >
+                Duration.ofSeconds(
+                    QUEUED_SUBMIT_MAX_RETRY_AFTER_SECONDS,
+                )
+            ) {
+                logger.error(
+                    "Queued ingestion submission to {}.{} was asked to retry after {}s, which exceeds the {}s limit: {}",
+                    database,
+                    table,
+                    retryAfter.seconds,
+                    QUEUED_SUBMIT_MAX_RETRY_AFTER_SECONDS,
+                    SasRedactor.redact(failure.error.message),
+                )
+                throw failure.error
+            }
+            var waitMs =
+                maxOf(decision.interval, retryAfter ?: Duration.ZERO)
+                    .toMillis()
+            if (waitMs > 0) {
+                waitMs += Random.nextLong(QUEUED_SUBMIT_RETRY_JITTER_MS)
+            }
+            logger.warn(
+                "Queued ingestion submission to {}.{} failed on attempt {}: {}. Retrying in {} ms",
+                database,
+                table,
+                retryNumber,
+                SasRedactor.redact(failure.error.message),
+                waitMs,
+            )
+            if (waitMs > 0) delay(waitMs)
+        }
+    }
+
+    private suspend fun submitOnce(
+        database: String,
+        table: String,
+        ingestRequest: IngestRequest,
+    ): SubmitAttempt {
+        val response: HttpResponse<IngestResponse> =
+            try {
+                this.apiClient.api.postQueuedIngest(
+                    database = database,
+                    table = table,
+                    ingestRequest = ingestRequest,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                return classifyTransportFailure(e, database, table)
+            }
+        return try {
+            SubmitAttempt.Accepted(
+                handleIngestResponse(
+                    response = response,
+                    database = database,
+                    table = table,
+                ),
+            )
+        } catch (e: IngestException) {
+            SubmitAttempt.Failed(
+                error = e,
+                safeToResubmit =
+                e.failureCode ==
+                    HttpStatusCode.TooManyRequests.value ||
+                    (
+                        e is IngestServiceException &&
+                            e.isPermanent == false
+                        ),
+                retryAfter = parseRetryAfter(response.headers),
+            )
+        }
+    }
+
+    private fun classifyTransportFailure(
+        e: Exception,
+        database: String,
+        table: String,
+    ): SubmitAttempt.Failed {
+        if (isConnectionNotEstablished(e)) {
+            return SubmitAttempt.Failed(
+                error =
+                IngestException(
+                    message =
+                    "Could not connect to ${this.apiClient.dmUrl} to submit queued ingestion to " +
+                        "$database.$table (${e.javaClass.simpleName}); the request was not sent.",
+                    cause = e,
+                    isPermanent = false,
+                ),
+                safeToResubmit = true,
+            )
+        }
+        if (e is IOException) {
+            logger.error(
+                "Queued ingestion submission to {}.{} failed after the request may have reached the service: {}",
+                database,
+                table,
+                SasRedactor.redact(e.message),
+            )
+            return SubmitAttempt.Failed(
+                error =
+                IngestException(
+                    message =
+                    "Queued ingestion submission to $database.$table failed after the request " +
+                        "may have reached the service (${e.javaClass.simpleName}); the ingestion " +
+                        "outcome is unknown and resubmitting may ingest the data twice. " +
+                        "OperationId $UNKNOWN_OPERATION_ID",
+                    cause = e,
+                    isPermanent = false,
+                ),
+                safeToResubmit = false,
+            )
+        }
+        logger.error(
+            "Queued ingestion submission to {}.{} failed: {}",
+            database,
+            table,
+            SasRedactor.redact(e.message),
+        )
+        return SubmitAttempt.Failed(error = e, safeToResubmit = false)
+    }
+
+    private sealed class SubmitAttempt {
+        class Accepted(val response: IngestResponse) : SubmitAttempt()
+
+        class Failed(
+            val error: Exception,
+            val safeToResubmit: Boolean,
+            val retryAfter: Duration? = null,
+        ) : SubmitAttempt()
     }
 
     override suspend fun getMaxSourcesPerMultiIngest(): Int {
@@ -436,7 +627,23 @@ internal constructor(
                 )
             }
         } else {
-            if (response.status == HttpStatusCode.NotFound.value) {
+            // The raw text keeps the service's error details (incl. the
+            // OneApiError "@permanent" flag) that the typed decode drops.
+            val rawBody: String? =
+                try {
+                    response.response.bodyAsText().takeIf {
+                        it.isNotBlank()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+            val serviceError = parseServiceError(rawBody)
+            if (
+                response.status == HttpStatusCode.NotFound.value &&
+                serviceError == null
+            ) {
                 val message =
                     "Endpoint ${this.apiClient.dmUrl} not found. Please ensure that the " +
                         "target cluster is correct and reachable."
@@ -481,23 +688,100 @@ internal constructor(
                 } else {
                     "N/A"
                 }
+            // A server error without the service's flag may come from a
+            // gateway after the DM already accepted the request.
+            val outcomeUnknown =
+                response.status >= 500 && serviceError?.permanent == null
+            val hasOperationId =
+                ingestResponseOperationId != "N/A" &&
+                    ingestResponseOperationId != UNKNOWN_OPERATION_ID
             val errorMessage =
                 buildSubmitFailureMessage(
                     database = database,
                     table = table,
                     status = response.status,
-                    responseBody = nonSuccessResponseBody,
-                    operationId = ingestResponseOperationId,
+                    responseBody = rawBody ?: nonSuccessResponseBody,
+                    operationId =
+                    if (outcomeUnknown && !hasOperationId) {
+                        UNKNOWN_OPERATION_ID
+                    } else {
+                        ingestResponseOperationId
+                    },
+                    note =
+                    if (outcomeUnknown) {
+                        "The service may have accepted the request; " +
+                            "resubmitting may ingest the data twice."
+                    } else {
+                        null
+                    },
                 )
-            logger.error(
-                "Queued ingestion failed with response: {}",
-                errorMessage,
-            )
+            // Failures that will be retried are logged by the retry loop,
+            // which reports the final outcome as an error.
+            val willRetry =
+                response.status == HttpStatusCode.TooManyRequests.value ||
+                    serviceError?.permanent == false
+            if (!willRetry) {
+                logger.error(
+                    "Queued ingestion failed with response: {}",
+                    errorMessage,
+                )
+            }
+            val cause = bodyDecodeError ?: RuntimeException(errorMessage)
+            if (serviceError?.permanent == false) {
+                throw IngestServiceException(
+                    errorCode = serviceError.code,
+                    errorReason = serviceError.type,
+                    errorMessage = serviceError.description,
+                    failureCode = response.status,
+                    isPermanent = false,
+                    message = errorMessage,
+                    cause = cause,
+                )
+            }
+            // Without the service's flag, only throttling and server errors
+            // are considered transient.
             throw IngestException(
                 message = errorMessage,
-                cause = bodyDecodeError ?: RuntimeException(errorMessage),
-                isPermanent = true,
+                cause = cause,
+                failureCode = response.status,
+                isPermanent =
+                serviceError?.permanent
+                    ?: (
+                        response.status !=
+                            HttpStatusCode.TooManyRequests
+                                .value &&
+                            response.status < 500
+                        ),
             )
+        }
+    }
+
+    private class ServiceError(
+        val code: String?,
+        val type: String?,
+        val description: String?,
+        val permanent: Boolean?,
+    )
+
+    /** Parses a Kusto OneApiError body (`{"error": {...}}`), if present. */
+    private fun parseServiceError(body: String?): ServiceError? {
+        if (body == null) return null
+        return try {
+            val error =
+                Json.parseToJsonElement(body).jsonObject["error"]
+                    as? JsonObject ?: return null
+            fun text(key: String) =
+                (error[key] as? JsonPrimitive)?.contentOrNull
+            ServiceError(
+                code = text("code"),
+                type = text("@type"),
+                description = text("@message") ?: text("message"),
+                permanent =
+                (error["@permanent"] as? JsonPrimitive)
+                    ?.booleanOrNull,
+            )
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -766,6 +1050,79 @@ internal constructor(
  */
 internal const val UNKNOWN_OPERATION_ID = "unknown"
 
+/** Default retry policy for submitting a queued ingestion to the DM. */
+val DEFAULT_QUEUED_SUBMIT_RETRY_POLICY: IngestRetryPolicy =
+    SimpleRetryPolicy(
+        intervalDuration =
+        Duration.ofSeconds(
+            QUEUED_SUBMIT_RETRY_INTERVAL_SECONDS,
+        ),
+        totalRetries = QUEUED_SUBMIT_RETRY_TOTAL_RETRIES,
+    )
+
+/**
+ * True when the failure happened while opening the connection, so the request
+ * was never sent and resending it cannot create a duplicate.
+ */
+internal fun isConnectionNotEstablished(error: Throwable): Boolean =
+    generateSequence(error) { it.cause.takeIf { cause -> cause !== it } }
+        .take(10)
+        .any {
+            it is ConnectException ||
+                it is UnknownHostException ||
+                it is UnresolvedAddressException ||
+                it is HttpConnectTimeoutException ||
+                it is ConnectTimeoutException
+        }
+
+/**
+ * Reads a `Retry-After` header given in seconds or as an HTTP date. Returns
+ * null when absent or unreadable.
+ */
+internal fun parseRetryAfter(
+    headers: Map<String, List<String>>,
+    clock: Clock = Clock.systemUTC(),
+): Duration? {
+    val value =
+        headers.entries
+            .firstOrNull { it.key.equals(HttpHeaders.RetryAfter, true) }
+            ?.value
+            ?.firstOrNull()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() } ?: return null
+    if (value.all { it.isDigit() }) {
+        // Too large for a Long still means "wait very long".
+        return Duration.ofSeconds(value.toLongOrNull() ?: Long.MAX_VALUE)
+    }
+    val at =
+        RETRY_AFTER_DATE_FORMATS.firstNotNullOfOrNull { format ->
+            try {
+                ZonedDateTime.parse(value, format)
+            } catch (_: DateTimeParseException) {
+                null
+            }
+        } ?: return null
+    return Duration.between(clock.instant(), at.toInstant()).let {
+        if (it.isNegative) Duration.ZERO else it
+    }
+}
+
+// HTTP-date forms recipients must accept (RFC 9110 section 5.6.7): IMF-fixdate,
+// RFC 850 and asctime.
+private val RETRY_AFTER_DATE_FORMATS =
+    listOf(
+        DateTimeFormatter.RFC_1123_DATE_TIME,
+        DateTimeFormatter.ofPattern(
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            Locale.US,
+        ),
+        DateTimeFormatter.ofPattern(
+            "EEE MMM ppd HH:mm:ss yyyy",
+            Locale.US,
+        )
+            .withZone(ZoneOffset.UTC),
+    )
+
 internal fun buildUnreadableSuccessResponseMessage(
     database: String,
     table: String,
@@ -782,7 +1139,9 @@ internal fun buildSubmitFailureMessage(
     status: Int,
     responseBody: Any?,
     operationId: String?,
+    note: String? = null,
 ): String =
     "Failed to submit Queued ingestion to $database.$table. " +
         "Status: $status, Body: ${SasRedactor.redact(responseBody)}. " +
+        (note?.let { "$it " } ?: "") +
         "OperationId ${operationId?.takeIf { it.isNotBlank() } ?: "N/A"}"

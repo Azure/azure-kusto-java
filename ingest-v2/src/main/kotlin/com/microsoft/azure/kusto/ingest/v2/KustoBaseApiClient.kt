@@ -56,7 +56,7 @@ open class KustoBaseApiClient(
     val engineUrl: String
         get() = IngestClientBase.getQueryEndpoint(dmUrl) ?: dmUrl
 
-    val api: DefaultApi by lazy {
+    open val api: DefaultApi by lazy {
         DefaultApi(baseUrl = dmUrl, httpClientConfig = setupConfig)
     }
 
