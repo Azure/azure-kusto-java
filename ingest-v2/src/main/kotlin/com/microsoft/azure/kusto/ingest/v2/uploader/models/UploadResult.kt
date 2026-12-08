@@ -3,6 +3,7 @@
 package com.microsoft.azure.kusto.ingest.v2.uploader.models
 
 import com.microsoft.azure.kusto.ingest.v2.common.BatchOperationResult
+import com.microsoft.azure.kusto.ingest.v2.common.utils.SasRedactor
 import java.time.Instant
 
 sealed class UploadResult {
@@ -16,7 +17,12 @@ sealed class UploadResult {
         override val completedAt: Instant,
         val blobUrl: String,
         val sizeBytes: Long,
-    ) : UploadResult()
+    ) : UploadResult() {
+        override fun toString(): String =
+            "Success(sourceName=$sourceName, startedAt=$startedAt, " +
+                "completedAt=$completedAt, " +
+                "blobUrl=${SasRedactor.redact(blobUrl)}, sizeBytes=$sizeBytes)"
+    }
 
     data class Failure(
         override val sourceName: String,
@@ -26,7 +32,14 @@ sealed class UploadResult {
         val errorMessage: String,
         val exception: Exception?,
         val isPermanent: Boolean = false,
-    ) : UploadResult()
+    ) : UploadResult() {
+        override fun toString(): String =
+            "Failure(sourceName=$sourceName, startedAt=$startedAt, " +
+                "completedAt=$completedAt, errorCode=$errorCode, " +
+                "errorMessage=${SasRedactor.redact(errorMessage)}, " +
+                "exception=${SasRedactor.redact(exception)}, " +
+                "isPermanent=$isPermanent)"
+    }
 }
 
 data class UploadResults(

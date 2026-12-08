@@ -12,6 +12,7 @@ import com.microsoft.azure.kusto.ingest.v2.common.models.IngestKind
 import com.microsoft.azure.kusto.ingest.v2.common.models.IngestRequestPropertiesBuilder
 import com.microsoft.azure.kusto.ingest.v2.common.models.withFormatFromSource
 import com.microsoft.azure.kusto.ingest.v2.common.utils.IngestionUtils
+import com.microsoft.azure.kusto.ingest.v2.common.utils.SasRedactor
 import com.microsoft.azure.kusto.ingest.v2.infrastructure.HttpResponse
 import com.microsoft.azure.kusto.ingest.v2.models.Format
 import com.microsoft.azure.kusto.ingest.v2.models.IngestRequestProperties
@@ -201,7 +202,7 @@ internal constructor(private val apiClient: KustoBaseApiClient) : IngestClient {
         when (source) {
             is BlobSource -> {
                 logger.info(
-                    "Streaming ingestion from BlobSource: ${source.blobPath}",
+                    "Streaming ingestion from BlobSource: ${SasRedactor.redact(source.blobPath)}",
                 )
                 submitStreamingIngestion(
                     database = database,
@@ -294,7 +295,7 @@ internal constructor(private val apiClient: KustoBaseApiClient) : IngestClient {
                 "Submitting streaming ingestion from blob for database: {}, table: {}, blob: {}. Host {}",
                 database,
                 table,
-                blobUrl,
+                SasRedactor.redact(blobUrl),
                 host,
             )
         } else {
@@ -355,7 +356,7 @@ internal constructor(private val apiClient: KustoBaseApiClient) : IngestClient {
         } catch (e: Exception) {
             logger.error(
                 "Exception occurred during streaming ingestion submission",
-                e,
+                SasRedactor.redactThrowable(e),
             )
             if (e is IngestException) throw e
             throw IngestException(
@@ -418,12 +419,15 @@ internal constructor(private val apiClient: KustoBaseApiClient) : IngestClient {
 
             // Try to parse the error response as Kusto OneApiError format
             val errorDetails = parseKustoErrorResponse(response)
+            // The service error may echo the source blob URL with its SAS
+            val description =
+                (errorDetails?.description ?: errorDetails?.message)?.let {
+                    SasRedactor.redact(it)
+                }
 
             val errorMessage =
                 if (errorDetails != null) {
                     // Use the detailed message from the Kusto error response
-                    val description =
-                        errorDetails.description ?: errorDetails.message
                     "Failed to submit streaming ingestion to $database.$table. " +
                         "Error: $description (Code: ${errorDetails.code}, Type: ${errorDetails.type})"
                 } else {
@@ -442,9 +446,7 @@ internal constructor(private val apiClient: KustoBaseApiClient) : IngestClient {
                 throw IngestRequestException(
                     errorCode = errorDetails?.code,
                     errorReason = errorDetails?.type,
-                    errorMessage =
-                    errorDetails?.description
-                        ?: errorDetails?.message,
+                    errorMessage = description,
                     databaseName = database,
                     failureCode = failureCode,
                     isPermanent = true,
@@ -454,9 +456,7 @@ internal constructor(private val apiClient: KustoBaseApiClient) : IngestClient {
                 throw IngestServiceException(
                     errorCode = errorDetails.code,
                     errorReason = errorDetails.type,
-                    errorMessage =
-                    errorDetails.description
-                        ?: errorDetails.message,
+                    errorMessage = description,
                     failureCode = failureCode,
                     isPermanent = false,
                     message = errorMessage,
@@ -491,7 +491,10 @@ internal constructor(private val apiClient: KustoBaseApiClient) : IngestClient {
                 return null
             }
 
-            logger.debug("Parsing error response: {}", bodyText)
+            logger.debug(
+                "Parsing error response: {}",
+                SasRedactor.redact(bodyText),
+            )
 
             val json = Json { ignoreUnknownKeys = true }
             val rootObject = json.parseToJsonElement(bodyText).jsonObject
@@ -520,7 +523,10 @@ internal constructor(private val apiClient: KustoBaseApiClient) : IngestClient {
                 permanent = permanent,
             )
         } catch (e: Exception) {
-            logger.warn("Failed to parse Kusto error response: ${e.message}", e)
+            logger.warn(
+                "Failed to parse Kusto error response: ${SasRedactor.redact(e.message)}",
+                SasRedactor.redactThrowable(e),
+            )
             null
         }
     }
