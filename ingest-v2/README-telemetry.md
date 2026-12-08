@@ -1,7 +1,8 @@
 # Ingestion telemetry
 
-Customer guide to observing SDK submission latency through customer-managed
-OpenTelemetry or direct export to your Kusto environment.
+Customer guide to observing SDK submission health, latency, bottlenecks and
+managed-streaming recovery through customer-managed OpenTelemetry or direct
+export to your Kusto environment.
 
 ## SDK submission latency
 
@@ -20,12 +21,12 @@ The timer surrounds the recorded ingestion body, using monotonic elapsed time:
 | Managed streaming | The whole recorded path, including streaming attempts, retry waits, and queued routing/fallback |
 
 Overlapping work is measured as elapsed time, not summed stage durations. Nested
-attempts contribute to the outer duration without additional histogram observations.
+attempts contribute to the outer duration without additional overall-duration observations.
 The timer excludes client construction, application buffering/serialization before
 SDK entry, Java-future scheduling before the recorded coroutine starts, initial
 span/instrument setup, and metric/advisor processing after the body.
 **Queued success means submission accepted, not final ingestion or query availability.**
-Separate status polling is not included. No stage-duration breakdown is added here.
+Separate status polling is not included. Stage timing is described below.
 
 Both `withOpenTelemetry(...)` (customer-owned OTel) and `withTelemetryToKusto(...)`
 (SDK-owned direct export) use this same instrument and its attributes:
@@ -153,5 +154,139 @@ Buckets
 | order by Window desc
 ```
 
-This feature provides measurements and query examples only, not dashboards,
+## Shared bottleneck and recovery timing
+
+Bottleneck analysis asks **where** time went; recovery analysis asks which work
+belonged to **retries or queued fallback**. They share one timing model, not
+separate copies of the same measurements.
+
+`kusto.ingest.stage.duration` records inclusive elapsed stage time in milliseconds.
+The existing `kusto.ingest.upload.duration` records the complete uploader call;
+upload is **not duplicated** in the stage-duration histogram.
+
+| Stage | Boundary |
+|---|---|
+| `validation` | Instrumented property preparation and validation blocks |
+| `source_prepare` | Instrumented source opening, size checks, streaming reads and cleanup |
+| `configuration` | Queued configuration-cache access and uploader container selection |
+| `upload` | Complete uploader call, including preparation, configuration, compression/transfer and storage retries; uses `kusto.ingest.upload.duration` |
+| `queued_submit` | Queued request through response/error handling |
+| `streaming_request` | Streaming request through response/error handling |
+| `retry_wait` | Actual managed-streaming retry delay, including scheduling delay; excludes policy callbacks and stream reset |
+
+These are not an exhaustive, non-overlapping timeline. Validation may contain
+configuration access; upload contains configuration and source preparation.
+Compression and transfer can overlap. **Do not add inclusive parent/child times,
+sum stage percentiles, or label overall duration minus stage totals as retry
+time.** Slow upload alone does not establish whether CPU, source reads or the
+network is responsible.
+
+### Execution groups and outcomes
+
+Each executed stage is timed once. Repeated executions in a logical call are
+accumulated by the following bounded dimensions, then exported at call completion:
+
+| Attribute | Meaning |
+|---|---|
+| `kusto.ingest.stage` | Stage from the table above |
+| `kusto.ingest.attempt.phase` | `initial`, `retry`, or `fallback` |
+| `kusto.ingest.stage.kind` | Concrete stage path: `streaming` or `queued`; `shared` for managed preparation/inter-attempt work outside a concrete path |
+| `kusto.ingest.stage.outcome` | Stage execution result: `success`, `failure`, or recognized `cancelled` |
+| `kusto.ingest.outcome` | Final outcome of the logical SDK call |
+
+`initial` includes ordinary queued calls and managed calls routed directly to
+queued ingestion by size/policy. **Direct queued routing is not recovery fallback.**
+`retry` identifies managed-streaming attempts after the first and actual retry
+waits. `fallback` identifies queued work performed after streaming fails.
+`kusto.ingest.kind` continues to describe the logical call's final effective path;
+use `kusto.ingest.stage.kind` to identify earlier streaming work in a queued result.
+Shared preparation is not optimistically labeled streaming before routing is known.
+The stable client/source/target attributes remain available.
+
+For each logical call and distinct execution group, a histogram receives **one
+observation equal to the group's total elapsed time**. Unexecuted stages produce
+no observation. For example, two failed streaming retries contribute to one
+`streaming_request/retry/failure` observation containing their combined time.
+Initial failed streaming, successful retries and queued fallback have separate
+groups. A percentile of these observations describes per-call group totals,
+**not individual attempt latency**. Histogram counts count calls with that group,
+not attempts; do not sum them to obtain logical-call or retry counts.
+
+Child spans named `kusto.ingest.stage.<stage>` retain individual executions and
+parentage under the logical call/attempt. Use the trace for a single call's
+timeline or individual attempt durations. Stage spans carry their execution
+outcome; the root span and completed-call metrics carry the final call outcome.
+There is no attempt number, operation ID or exception message in timing labels.
+
+A successful call can have `stage.outcome=failure` on an earlier attempt and
+`kusto.ingest.outcome=success` overall. Those are recovered failures, not extra
+failed logical calls. Terminal error categories/status codes are not copied onto
+unrelated stages. The existing logical-call count and overall-duration histogram
+still receive exactly one observation per call.
+
+### Recovery coverage and upload compatibility
+
+Retry-specific timing covers the **managed-streaming retry loop** and its explicit
+waits. It does not expose retries hidden inside HTTP or Azure Storage clients.
+SDK uploader retries remain included in the upload envelope but are not separately
+attributed by this model. Zero/skipped delays and exhausted policies produce no
+wait observation. Cancellation during an actual wait retains elapsed wait time.
+Policy callbacks, stream reset, routing decisions and other uninstrumented work
+can contribute only to the overall duration.
+
+Recovery duration is not automatically avoidable waste. Selecting `phase=retry`
+shows repeated streaming work/waits; selecting `phase=fallback` shows queued
+recovery work. These are elapsed times, not additional bytes, CPU usage or cost.
+
+Upload timing retains its complete-uploader boundary, now includes failed and
+cancelled uploads, and is exported when the logical call finishes. Older data
+recorded only successful uploader completions, with fewer attributes. Filter
+`kusto.ingest.stage.outcome=success` for successful-upload comparisons, and do not
+mix old and new series as if they were identical.
+
+Both timing histograms use the same recommended duration boundaries as overall
+duration. Customer OTel Views can override each instrument independently.
+In direct Kusto export their `_sum`, `_count` and `_bucket` rows use the existing
+schema and bucket semantics. No second recovery-duration metric is added.
+
+### Comparing stage and recovery groups in Kusto
+
+For SDK-owned direct export, this example aggregates delta-interval summary rows
+from the current timing model. `MeanGroupMs` is a mean per-call group total,
+not a per-attempt mean. Each group count includes only calls executing that group.
+Filter `CallOutcome == "success"` to study recovery within successful calls,
+or `Phase == "retry"` / `Phase == "fallback"` for those execution roles.
+
+```kql
+OTELMetrics
+| where Timestamp > ago(1h) and MetricUnit == "ms"
+| where MetricName in (
+    "kusto.ingest.stage.duration_sum", "kusto.ingest.stage.duration_count",
+    "kusto.ingest.upload.duration_sum", "kusto.ingest.upload.duration_count")
+| where isnotempty(tostring(MetricAttributes["kusto.ingest.stage"]))
+| extend Stage = tostring(MetricAttributes["kusto.ingest.stage"]),
+         Phase = tostring(MetricAttributes["kusto.ingest.attempt.phase"]),
+         StageOutcome = tostring(MetricAttributes["kusto.ingest.stage.outcome"]),
+         CallOutcome = tostring(MetricAttributes["kusto.ingest.outcome"]),
+         StageKind = tostring(MetricAttributes["kusto.ingest.stage.kind"]),
+         ClientKind = tostring(MetricAttributes["kusto.ingest.client_kind"]),
+         Db = tostring(MetricAttributes["kusto.database"]),
+         TargetTable = tostring(MetricAttributes["kusto.table"]),
+         SourceType = tostring(MetricAttributes["kusto.source.type"]),
+         Shape = tostring(MetricAttributes["kusto.ingest.submission_shape"])
+| summarize TotalGroupMs = sumif(MetricValue, MetricName endswith "_sum"),
+            CallsWithGroup = sumif(MetricValue, MetricName endswith "_count")
+    by Stage, Phase, StageOutcome, CallOutcome, StageKind, ClientKind,
+       Db, TargetTable, SourceType, Shape
+| where CallsWithGroup > 0
+| extend MeanGroupMs = TotalGroupMs / CallsWithGroup
+| order by TotalGroupMs desc
+```
+
+Only use that summary query for the SDK-owned delta exporter; externally exported
+cumulative series require reset-aware delta conversion first. For percentiles,
+use histogram buckets as described above, retaining the stage/group dimensions
+and selecting the appropriate instrument. Do not mix different bucket layouts.
+
+These features provide measurements and query examples only, not dashboards,
 automatic tuning, alerts, or final-ingestion tracking.

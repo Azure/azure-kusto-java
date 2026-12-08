@@ -10,8 +10,10 @@ import com.microsoft.azure.kusto.ingest.v2.client.QueuedIngestClient
 import com.microsoft.azure.kusto.ingest.v2.client.StreamingIngestClient
 import com.microsoft.azure.kusto.ingest.v2.client.policy.DefaultManagedStreamingPolicy
 import com.microsoft.azure.kusto.ingest.v2.client.policy.ManagedStreamingPolicy
+import com.microsoft.azure.kusto.ingest.v2.client.policy.ManagedStreamingRequestFailureDetails
 import com.microsoft.azure.kusto.ingest.v2.common.CachedConfigurationData
 import com.microsoft.azure.kusto.ingest.v2.common.ConfigurationCache
+import com.microsoft.azure.kusto.ingest.v2.common.SimpleRetryPolicy
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
 import com.microsoft.azure.kusto.ingest.v2.common.models.ClientDetails
 import com.microsoft.azure.kusto.ingest.v2.models.ConfigurationResponse
@@ -48,6 +50,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertSame
+import kotlin.test.assertTrue
 
 class SubmissionHealthTest {
     private lateinit var reader: InMemoryMetricReader
@@ -310,6 +313,21 @@ class SubmissionHealthTest {
             "prepare_upload",
             attrs[IngestTelemetryAttributes.FAILURE_STAGE],
         )
+        val upload =
+            reader.collectAllMetrics()
+                .single { it.name == "kusto.ingest.upload.duration" }
+                .histogramData
+                .points
+                .single()
+        assertEquals(1L, upload.count)
+        assertEquals(
+            "failure",
+            upload.attributes[IngestTelemetryAttributes.STAGE_OUTCOME],
+        )
+        assertEquals(
+            "failure",
+            upload.attributes[IngestTelemetryAttributes.OUTCOME],
+        )
         assertEquals(0, requests.get())
     }
 
@@ -384,6 +402,163 @@ class SubmissionHealthTest {
             assertEquals(
                 "queued",
                 attrs[IngestTelemetryAttributes.INGEST_KIND],
+            )
+            val stages =
+                reader.collectAllMetrics()
+                    .single {
+                        it.name == "kusto.ingest.stage.duration"
+                    }
+                    .histogramData
+                    .points
+            assertTrue(
+                stages.all {
+                    it.attributes[
+                        IngestTelemetryAttributes
+                            .ATTEMPT_PHASE,
+                    ] == "initial"
+                },
+            )
+            assertTrue(
+                stages.any {
+                    it.attributes[IngestTelemetryAttributes.STAGE] ==
+                        "validation" &&
+                        it.attributes[
+                            IngestTelemetryAttributes
+                                .STAGE_KIND,
+                        ] == "shared"
+                },
+            )
+            assertEquals(
+                "queued",
+                stages.single {
+                    it.attributes[
+                        IngestTelemetryAttributes
+                            .STAGE,
+                    ] == "queued_submit"
+                }
+                    .attributes[
+                    IngestTelemetryAttributes.STAGE_KIND,
+                ],
+            )
+        }
+
+    @Test
+    fun `managed retry and fallback share timings while preserving final success`() =
+        runBlocking {
+            tokenFailure = SocketTimeoutException("transient token failure")
+            val failures = AtomicInteger()
+            val policy =
+                object :
+                    ManagedStreamingPolicy by DefaultManagedStreamingPolicy() {
+                    override val retryPolicy =
+                        SimpleRetryPolicy(
+                            Duration.ofMillis(10),
+                            totalRetries = 1,
+                        )
+
+                    override fun streamingErrorCallback(
+                        source: IngestionSource,
+                        database: String,
+                        table: String,
+                        props: IngestRequestProperties?,
+                        failureDetails: ManagedStreamingRequestFailureDetails,
+                    ) {
+                        if (failures.incrementAndGet() == 2) {
+                            tokenFailure = null
+                        }
+                    }
+                }
+            val managed =
+                ManagedStreamingIngestClient(
+                    StreamingIngestClient(
+                        apiClient,
+                        telemetry = telemetry,
+                    ),
+                    queued,
+                    policy,
+                    telemetry = telemetry,
+                )
+            managed.ingestAsync("db", "table", blob(), null)
+            assertEquals(2, failures.get())
+            assertEquals(
+                "success",
+                attributes()[IngestTelemetryAttributes.OUTCOME],
+            )
+            val metrics = reader.collectAllMetrics()
+            val stages =
+                metrics.single {
+                    it.name == "kusto.ingest.stage.duration"
+                }
+                    .histogramData
+                    .points
+            val requests =
+                stages.filter {
+                    it.attributes[IngestTelemetryAttributes.STAGE] ==
+                        "streaming_request"
+                }
+            assertEquals(
+                setOf("initial", "retry"),
+                requests
+                    .map {
+                        it.attributes[
+                            IngestTelemetryAttributes
+                                .ATTEMPT_PHASE,
+                        ]
+                    }
+                    .toSet(),
+            )
+            assertTrue(
+                requests.all {
+                    it.attributes[
+                        IngestTelemetryAttributes
+                            .STAGE_OUTCOME,
+                    ] == "failure" &&
+                        it.attributes[
+                            IngestTelemetryAttributes
+                                .STAGE_KIND,
+                        ] == "streaming"
+                },
+            )
+            assertTrue(
+                stages.all {
+                    it.attributes[IngestTelemetryAttributes.OUTCOME] ==
+                        "success"
+                },
+            )
+            val fallback =
+                stages.single {
+                    it.attributes[IngestTelemetryAttributes.STAGE] ==
+                        "queued_submit"
+                }
+            assertEquals(
+                "fallback",
+                fallback.attributes[
+                    IngestTelemetryAttributes.ATTEMPT_PHASE,
+                ],
+            )
+            assertEquals(
+                "queued",
+                fallback.attributes[
+                    IngestTelemetryAttributes.STAGE_KIND,
+                ],
+            )
+            assertEquals(
+                1L,
+                stages.single {
+                    it.attributes[
+                        IngestTelemetryAttributes
+                            .STAGE,
+                    ] == "retry_wait"
+                }
+                    .count,
+            )
+            assertEquals(
+                1L,
+                metrics.single { it.name == "kusto.ingest.retry.count" }
+                    .longSumData
+                    .points
+                    .single()
+                    .value,
             )
         }
 

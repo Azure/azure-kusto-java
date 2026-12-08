@@ -24,6 +24,7 @@ import com.microsoft.azure.kusto.ingest.v2.source.CompressionType
 import com.microsoft.azure.kusto.ingest.v2.source.LocalSource
 import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestFailureStage
 import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestRecorder
+import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestStage
 import com.microsoft.azure.kusto.ingest.v2.uploader.compression.CompressionException
 import com.microsoft.azure.kusto.ingest.v2.uploader.models.UploadErrorCode
 import com.microsoft.azure.kusto.ingest.v2.uploader.models.UploadResult
@@ -74,7 +75,10 @@ abstract class ContainerUploaderBase(
 
     override suspend fun uploadAsync(local: LocalSource): BlobSource {
         // Get the stream and validate it
-        val originalStream = local.data()
+        val originalStream =
+            IngestRecorder.recordTiming(IngestStage.SOURCE_PREPARE) {
+                local.data()
+            }
         val name = local.generateBlobName()
 
         val errorCode = checkStreamForErrors(originalStream)
@@ -89,8 +93,10 @@ abstract class ContainerUploaderBase(
 
         // Check size limit if not ignored (check original size before compression)
         val availableSize =
-            withContext(Dispatchers.IO) { originalStream.available() }
-                .toLong()
+            IngestRecorder.recordTiming(IngestStage.SOURCE_PREPARE) {
+                withContext(Dispatchers.IO) { originalStream.available() }
+                    .toLong()
+            }
         if (!ignoreSizeLimit && availableSize > 0) {
             if (availableSize > maxDataSize) {
                 logger.error(

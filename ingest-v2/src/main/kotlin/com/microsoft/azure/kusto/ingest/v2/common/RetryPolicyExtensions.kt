@@ -2,6 +2,9 @@
 // Licensed under the MIT License.
 package com.microsoft.azure.kusto.ingest.v2.common
 
+import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestAttemptPhase
+import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestRecorder
+import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestStage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 
@@ -72,7 +75,13 @@ suspend fun <T> IngestRetryPolicy.runWithRetry(
                                     "Cancelled during retry delay",
                                 )
                             }
-                            delay(delayDuration.toMillis())
+                            // Time only the actual wait, not policy callbacks or stream reset.
+                            IngestRecorder.recordTiming(
+                                IngestStage.RETRY_WAIT,
+                                phase = IngestAttemptPhase.RETRY,
+                            ) {
+                                delay(delayDuration.toMillis())
+                            }
                         }
                     }
                     onRetry?.invoke(attempt, ex, isPermanent)

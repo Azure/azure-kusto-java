@@ -21,8 +21,10 @@ import com.microsoft.azure.kusto.ingest.v2.models.StatusResponse
 import com.microsoft.azure.kusto.ingest.v2.source.BlobSource
 import com.microsoft.azure.kusto.ingest.v2.source.IngestionSource
 import com.microsoft.azure.kusto.ingest.v2.source.LocalSource
+import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestAttemptPhase
 import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestFailureStage
 import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestRecorder
+import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestStage
 import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestTelemetryAttributes
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -302,7 +304,10 @@ internal constructor(
         table: String,
         props: IngestRequestProperties?,
     ): ExtendedIngestResponse {
-        val stream = source.data()
+        val stream =
+            IngestRecorder.recordTiming(IngestStage.SOURCE_PREPARE) {
+                source.data()
+            }
         if (!stream.isValidForIngest()) {
             throw IngestClientException(
                 message =
@@ -312,7 +317,9 @@ internal constructor(
         }
 
         val streamSize =
-            withContext(Dispatchers.IO) { stream.available() }.toLong()
+            IngestRecorder.recordTiming(IngestStage.SOURCE_PREPARE) {
+                withContext(Dispatchers.IO) { stream.available() }.toLong()
+            }
 
         if (
             shouldUseQueuedIngestBySize(streamSize) ||
@@ -366,12 +373,20 @@ internal constructor(
                     currentAttempt = attempt
                     telemetryOutcome?.retries = (attempt - 1u).toInt()
                     val result =
-                        streamingIngestClient.ingestAsync(
-                            database,
-                            table,
-                            source,
-                            props,
-                        )
+                        IngestRecorder.withAttempt(
+                            if (attempt == 1u) {
+                                IngestAttemptPhase.INITIAL
+                            } else {
+                                IngestAttemptPhase.RETRY
+                            },
+                        ) {
+                            streamingIngestClient.ingestAsync(
+                                database,
+                                table,
+                                source,
+                                props,
+                            )
+                        }
                     val requestDuration =
                         Duration.ofMillis(
                             Instant.now(Clock.systemUTC())
@@ -430,7 +445,9 @@ internal constructor(
             lastException?.message,
         )
         telemetryOutcome?.fellBackToQueued = true
-        return invokeQueuedIngestionAsync(database, table, source, props)
+        return IngestRecorder.withAttempt(IngestAttemptPhase.FALLBACK) {
+            invokeQueuedIngestionAsync(database, table, source, props)
+        }
     }
 
     private fun resetLocalSourceIfPossible(source: IngestionSource) {

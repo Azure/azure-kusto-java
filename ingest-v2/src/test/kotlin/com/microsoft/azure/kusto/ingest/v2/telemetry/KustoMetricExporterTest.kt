@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 package com.microsoft.azure.kusto.ingest.v2.telemetry
 
+import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
+import com.microsoft.azure.kusto.ingest.v2.common.models.IngestKind
 import io.mockk.mockk
 import io.opentelemetry.api.common.Attributes
 import io.opentelemetry.sdk.OpenTelemetrySdk
@@ -11,6 +13,7 @@ import io.opentelemetry.sdk.metrics.data.AggregationTemporality
 import io.opentelemetry.sdk.metrics.export.AggregationTemporalitySelector
 import io.opentelemetry.sdk.resources.Resource
 import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.double
@@ -21,6 +24,109 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class KustoMetricExporterTest {
+    @Test
+    fun `stage export separates recovered execution failure from final success`() {
+        val reader =
+            InMemoryMetricReader.builder()
+                .setAggregationTemporalitySelector(
+                    AggregationTemporalitySelector.deltaPreferred(),
+                )
+                .build()
+        val provider =
+            SdkMeterProvider.builder().registerMetricReader(reader).build()
+        OpenTelemetrySdk.builder().setMeterProvider(provider).build().use { sdk,
+            ->
+            val telemetry = IngestTelemetry.createOwned(sdk)
+            runBlocking {
+                IngestRecorder.record(
+                    telemetry,
+                    null,
+                    "kusto.ingest",
+                    IngestKind.STREAMING,
+                    "db",
+                    "table",
+                    null,
+                ) { _, _ ->
+                    runCatching {
+                        IngestRecorder.recordStage(
+                            IngestFailureStage.STREAMING_ATTEMPT,
+                        ) {
+                            throw IngestException("recovered")
+                        }
+                    }
+                    IngestRecorder.withAttempt(IngestAttemptPhase.RETRY) {
+                        IngestRecorder.recordStage(
+                            IngestFailureStage.STREAMING_ATTEMPT,
+                        ) {
+                            "accepted"
+                        }
+                    }
+                }
+            }
+            val rows =
+                KustoMetricExporter(mockk(), mockk(), "db")
+                    .metricToJsonRows(
+                        reader.collectAllMetrics().single {
+                            it.name == "kusto.ingest.stage.duration"
+                        },
+                    )
+                    .map { Json.parseToJsonElement(it).jsonObject }
+                    .filter { it.name().endsWith("_bucket") }
+            val totals =
+                rows.filter {
+                    it["MetricAttributes"]!!
+                        .jsonObject["le"]!!
+                        .jsonPrimitive
+                        .content == "+Inf"
+                }
+            assertEquals(2, totals.size)
+            assertEquals(
+                setOf("initial", "retry"),
+                totals.map {
+                    it["MetricAttributes"]!!
+                        .jsonObject[
+                        "kusto.ingest.attempt.phase",
+                    ]!!
+                        .jsonPrimitive
+                        .content
+                }
+                    .toSet(),
+            )
+            for (row in totals) {
+                val attrs = row["MetricAttributes"]!!.jsonObject
+                assertEquals(
+                    "success",
+                    attrs["kusto.ingest.outcome"]!!.jsonPrimitive.content,
+                )
+                assertEquals(
+                    "streaming_request",
+                    attrs["kusto.ingest.stage"]!!.jsonPrimitive.content,
+                )
+                assertEquals(
+                    "streaming",
+                    attrs["kusto.ingest.stage.kind"]!!.jsonPrimitive.content,
+                )
+                val phase =
+                    attrs["kusto.ingest.attempt.phase"]!!
+                        .jsonPrimitive
+                        .content
+                assertEquals(
+                    if (phase == "initial") "failure" else "success",
+                    attrs["kusto.ingest.stage.outcome"]!!
+                        .jsonPrimitive
+                        .content,
+                )
+                assertEquals(
+                    "delta",
+                    attrs["otel.aggregation.temporality"]!!
+                        .jsonPrimitive
+                        .content,
+                )
+                assertEquals(1.0, row.value())
+            }
+        }
+    }
+
     @Test
     fun `submission latency buckets retain thresholds and overflow in kusto`() {
         val reader =

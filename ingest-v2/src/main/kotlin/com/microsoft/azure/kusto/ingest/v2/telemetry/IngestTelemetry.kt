@@ -53,6 +53,21 @@ private constructor(
             )
             .build()
 
+    /**
+     * Inclusive stage totals per logical call, phase, stage outcome and path.
+     * Upload uses [uploadDuration] instead, avoiding a duplicate measurement.
+     */
+    val stageDuration: DoubleHistogram =
+        meter.histogramBuilder("kusto.ingest.stage.duration")
+            .setDescription(
+                "Inclusive ingestion stage time per SDK call and execution group",
+            )
+            .setUnit("ms")
+            .setExplicitBucketBoundariesAdvice(
+                DURATION_BUCKET_BOUNDARIES_MS,
+            )
+            .build()
+
     /** Logical SDK calls; queued success means submission accepted. */
     val ingestCount: LongCounter =
         meter.counterBuilder("kusto.ingest.count")
@@ -101,11 +116,20 @@ private constructor(
             .setUnit("By")
             .build()
 
-    /** Blob upload duration in milliseconds. */
+    /**
+     * Complete uploader-call duration, including configuration, compression and
+     * internal retries, not pure network transfer. Failed/cancelled uploads are
+     * retained with stage and logical-call outcomes.
+     */
     val uploadDuration: DoubleHistogram =
         meter.histogramBuilder("kusto.ingest.upload.duration")
-            .setDescription("Blob upload duration")
+            .setDescription(
+                "Inclusive upload pipeline time per SDK call and execution group",
+            )
             .setUnit("ms")
+            .setExplicitBucketBoundariesAdvice(
+                DURATION_BUCKET_BOUNDARIES_MS,
+            )
             .build()
 
     /** Number of retry attempts. */

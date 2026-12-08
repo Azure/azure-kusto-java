@@ -39,4 +39,5 @@ If the server starts successfully, you'll see the following output:
 ## Ingestion telemetry
 
 See the [customer telemetry guide](README-telemetry.md) for SDK submission latency,
-histogram configuration, and OpenTelemetry/Kusto analysis examples.
+shared stage/recovery timing, histogram configuration, and OpenTelemetry/Kusto
+analysis examples.

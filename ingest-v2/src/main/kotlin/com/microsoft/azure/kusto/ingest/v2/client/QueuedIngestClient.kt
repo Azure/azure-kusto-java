@@ -26,6 +26,7 @@ import com.microsoft.azure.kusto.ingest.v2.source.IngestionSource
 import com.microsoft.azure.kusto.ingest.v2.source.LocalSource
 import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestFailureStage
 import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestRecorder
+import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestStage
 import com.microsoft.azure.kusto.ingest.v2.telemetry.IngestTelemetryAttributes
 import com.microsoft.azure.kusto.ingest.v2.uploader.IUploader
 import io.ktor.http.HttpStatusCode
@@ -360,8 +361,11 @@ internal constructor(
     override suspend fun getMaxSourcesPerMultiIngest(): Int {
         // Get from configuration or return a default value
         return try {
-            return cachedConfiguration
-                .getConfiguration()
+            return IngestRecorder.recordStage(
+                IngestFailureStage.CONFIGURATION,
+            ) {
+                cachedConfiguration.getConfiguration()
+            }
                 .ingestionSettings
                 ?.maxBlobsPerBatch
                 ?.toInt() ?: MAX_BLOBS_PER_BATCH
@@ -395,20 +399,13 @@ internal constructor(
             is LocalSource -> {
                 // Upload the local source to blob storage, then ingest
                 // Note: We pass the original LocalSource to preserve format information
-                val uploadStart = System.nanoTime()
                 val blobSource =
                     IngestRecorder.recordStage(
                         IngestFailureStage.PREPARE_UPLOAD,
+                        timingStage = IngestStage.UPLOAD,
                     ) {
                         uploader.uploadAsync(source)
                     }
-                com.microsoft.azure.kusto.ingest.v2.telemetry.IngestRecorder
-                    .recordUpload(
-                        telemetry,
-                        database,
-                        table,
-                        (System.nanoTime() - uploadStart) / 1_000_000.0,
-                    )
                 // Use the original source's format
                 return ingestAsyncInternal(
                     database,

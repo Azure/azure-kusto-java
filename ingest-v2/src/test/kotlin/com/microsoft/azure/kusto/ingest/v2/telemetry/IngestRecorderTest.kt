@@ -2,9 +2,12 @@
 // Licensed under the MIT License.
 package com.microsoft.azure.kusto.ingest.v2.telemetry
 
+import com.microsoft.azure.kusto.ingest.v2.common.RetryDecision
+import com.microsoft.azure.kusto.ingest.v2.common.SimpleRetryPolicy
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
 import com.microsoft.azure.kusto.ingest.v2.common.models.ExtendedIngestResponse
 import com.microsoft.azure.kusto.ingest.v2.common.models.IngestKind
+import com.microsoft.azure.kusto.ingest.v2.common.runWithRetry
 import com.microsoft.azure.kusto.ingest.v2.models.IngestResponse
 import com.microsoft.azure.kusto.ingest.v2.uploader.models.UploadErrorCode
 import io.opentelemetry.sdk.OpenTelemetrySdk
@@ -15,12 +18,16 @@ import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter
 import io.opentelemetry.sdk.trace.SdkTracerProvider
 import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import java.time.Clock
+import java.time.Duration
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZoneOffset
@@ -89,6 +96,306 @@ class IngestRecorderTest {
         metrics.single { it.name == "kusto.ingest.count" }
             .longSumData
             .points
+
+    @Test
+    fun `shared stage timing separates retries and fallback without counting more calls`() {
+        var retryBodyNanos = 0L
+        runBlocking {
+            record(IngestKind.STREAMING) { outer ->
+                SimpleRetryPolicy(Duration.ofMillis(10), totalRetries = 2)
+                    .runWithRetry(
+                        action = { attempt ->
+                            IngestRecorder.withAttempt(
+                                if (attempt == 1u) {
+                                    IngestAttemptPhase.INITIAL
+                                } else {
+                                    IngestAttemptPhase.RETRY
+                                },
+                            ) {
+                                record(IngestKind.STREAMING) {
+                                    IngestRecorder.recordStage(
+                                        IngestFailureStage
+                                            .STREAMING_ATTEMPT,
+                                    ) {
+                                        val started = System.nanoTime()
+                                        delay(10)
+                                        if (attempt > 1u) {
+                                            retryBodyNanos +=
+                                                System.nanoTime() -
+                                                started
+                                        }
+                                        throw IngestException(
+                                            "transient",
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                        throwOnExhaustedRetries = false,
+                    )
+                outer.fellBackToQueued = true
+                IngestRecorder.withAttempt(IngestAttemptPhase.FALLBACK) {
+                    record(IngestKind.QUEUED) {
+                        IngestRecorder.recordStage(
+                            IngestFailureStage.QUEUED_SUBMIT,
+                        ) {
+                            response(IngestKind.QUEUED)
+                        }
+                    }
+                }
+            }
+        }
+        val metrics = metricReader.collectAllMetrics()
+        assertEquals(1L, countPoints(metrics).single().value)
+        val points =
+            metrics.single { it.name == "kusto.ingest.stage.duration" }
+                .histogramData
+                .points
+        fun point(stage: String, phase: String) =
+            points.single {
+                it.attributes[IngestTelemetryAttributes.STAGE] == stage &&
+                    it.attributes[
+                        IngestTelemetryAttributes
+                            .ATTEMPT_PHASE,
+                    ] == phase
+            }
+        val retry = point("streaming_request", "retry")
+        assertEquals(1L, retry.count)
+        assertTrue(retry.sum >= retryBodyNanos / 1_000_000.0)
+        assertEquals(
+            "failure",
+            retry.attributes[IngestTelemetryAttributes.STAGE_OUTCOME],
+        )
+        assertEquals(
+            "streaming",
+            retry.attributes[IngestTelemetryAttributes.STAGE_KIND],
+        )
+        assertEquals(
+            "queued",
+            retry.attributes[IngestTelemetryAttributes.INGEST_KIND],
+        )
+        assertEquals(1L, point("retry_wait", "retry").count)
+        assertEquals(
+            "failure",
+            point("streaming_request", "initial")
+                .attributes[IngestTelemetryAttributes.STAGE_OUTCOME],
+        )
+        assertEquals(
+            "success",
+            point("queued_submit", "fallback")
+                .attributes[IngestTelemetryAttributes.STAGE_OUTCOME],
+        )
+        assertTrue(
+            points.all {
+                it.attributes[IngestTelemetryAttributes.OUTCOME] ==
+                    "success"
+            },
+        )
+        assertTrue(
+            points.all {
+                it.attributes[IngestTelemetryAttributes.FAILURE_STAGE] ==
+                    null
+            },
+        )
+        val executions =
+            spanExporter.finishedSpanItems.filter {
+                it.name == "kusto.ingest.stage.streaming_request" &&
+                    it.attributes[
+                        IngestTelemetryAttributes
+                            .ATTEMPT_PHASE,
+                    ] == "retry"
+            }
+        assertEquals(2, executions.size)
+        val attemptSpans =
+            spanExporter.finishedSpanItems.filter {
+                it.name == "kusto.ingest.streaming"
+            }
+        assertTrue(
+            executions.all { execution ->
+                attemptSpans.any { it.spanId == execution.parentSpanId }
+            },
+        )
+    }
+
+    @Test
+    fun `failed upload retains inclusive configuration timing without duplicate upload metric`() {
+        val original = IngestException("upload failed")
+        val thrown =
+            assertThrows<IngestException> {
+                runBlocking {
+                    record(IngestKind.QUEUED) {
+                        IngestRecorder.recordStage(
+                            IngestFailureStage.PREPARE_UPLOAD,
+                            IngestStage.UPLOAD,
+                        ) {
+                            IngestRecorder.recordStage(
+                                IngestFailureStage.CONFIGURATION,
+                            ) {
+                                delay(10)
+                            }
+                            throw original
+                        }
+                    }
+                }
+            }
+        assertSame(original, thrown)
+        val metrics = metricReader.collectAllMetrics()
+        val upload =
+            metrics.single { it.name == "kusto.ingest.upload.duration" }
+                .histogramData
+                .points
+                .single()
+        val stages =
+            metrics.single { it.name == "kusto.ingest.stage.duration" }
+                .histogramData
+                .points
+        val configuration = stages.single()
+        assertEquals(
+            "configuration",
+            configuration.attributes[IngestTelemetryAttributes.STAGE],
+        )
+        assertEquals(
+            "success",
+            configuration.attributes[
+                IngestTelemetryAttributes.STAGE_OUTCOME,
+            ],
+        )
+        assertEquals(
+            "failure",
+            configuration.attributes[IngestTelemetryAttributes.OUTCOME],
+        )
+        assertEquals(
+            "failure",
+            upload.attributes[IngestTelemetryAttributes.STAGE_OUTCOME],
+        )
+        assertEquals(1L, upload.count)
+        assertTrue(upload.sum >= configuration.sum)
+        assertNull(
+            configuration.attributes[
+                IngestTelemetryAttributes.FAILURE_STAGE,
+            ],
+        )
+        val spans = spanExporter.finishedSpanItems
+        assertEquals(
+            spans.single { it.name == "kusto.ingest.stage.upload" }.spanId,
+            spans.single { it.name == "kusto.ingest.stage.configuration" }
+                .parentSpanId,
+        )
+    }
+
+    @Test
+    fun `cancelled retry delay is measured without starting another attempt`() =
+        runBlocking {
+            var attempts = 0
+            val job =
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    record(IngestKind.STREAMING) {
+                        SimpleRetryPolicy(
+                            Duration.ofSeconds(30),
+                            totalRetries = 1,
+                        )
+                            .runWithRetry(
+                                action = {
+                                    attempts++
+                                    throw IngestException(
+                                        "retry",
+                                    )
+                                },
+                            )
+                    }
+                }
+            job.cancelAndJoin()
+            assertEquals(1, attempts)
+            val metrics = metricReader.collectAllMetrics()
+            val wait =
+                metrics.single {
+                    it.name == "kusto.ingest.stage.duration"
+                }
+                    .histogramData
+                    .points
+                    .single()
+            assertEquals(
+                "retry_wait",
+                wait.attributes[IngestTelemetryAttributes.STAGE],
+            )
+            assertEquals(
+                "retry",
+                wait.attributes[IngestTelemetryAttributes.ATTEMPT_PHASE],
+            )
+            assertEquals(
+                "cancelled",
+                wait.attributes[IngestTelemetryAttributes.STAGE_OUTCOME],
+            )
+            assertEquals(
+                "cancelled",
+                wait.attributes[IngestTelemetryAttributes.OUTCOME],
+            )
+            assertEquals(1L, wait.count)
+            assertEquals(
+                0L,
+                metrics.single {
+                    it.name == "kusto.ingest.active_operations"
+                }
+                    .longSumData
+                    .points
+                    .sumOf { it.value },
+            )
+        }
+
+    @Test
+    fun `immediate retries do not invent retry wait time or alter callback order`() =
+        runBlocking {
+            val events = mutableListOf<String>()
+            record(IngestKind.STREAMING) {
+                val result =
+                    SimpleRetryPolicy(
+                        Duration.ofSeconds(30),
+                        totalRetries = 1,
+                    )
+                        .runWithRetry(
+                            action = { attempt ->
+                                events += "attempt-$attempt"
+                                if (attempt == 1u) {
+                                    throw IngestException(
+                                        "retry",
+                                    )
+                                }
+                                response(IngestKind.STREAMING)
+                            },
+                            shouldRetry = { _, _, _ ->
+                                RetryDecision
+                                    .ContinueWithoutDelay
+                            },
+                            onRetry = { _, _, _ ->
+                                events += "retry"
+                            },
+                        )
+                assertEquals(IngestKind.STREAMING, result?.ingestionType)
+            }
+            assertEquals(listOf("attempt-1", "retry", "attempt-2"), events)
+            assertFalse(
+                metricReader.collectAllMetrics().any {
+                    it.name == "kusto.ingest.stage.duration"
+                },
+            )
+        }
+
+    @Test
+    fun `stage timing outside an active recording is a pass through`() =
+        runBlocking {
+            val expected = Any()
+            val result =
+                IngestRecorder.withAttempt(IngestAttemptPhase.RETRY) {
+                    IngestRecorder.recordStage(
+                        IngestFailureStage.VALIDATION,
+                    ) {
+                        expected
+                    }
+                }
+            assertSame(expected, result)
+            assertTrue(metricReader.collectAllMetrics().isEmpty())
+            assertTrue(spanExporter.finishedSpanItems.isEmpty())
+        }
 
     @Test
     fun `nested calls are counted once and fallback reports the final kind`() {

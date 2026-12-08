@@ -13,6 +13,8 @@ import com.microsoft.azure.kusto.ingest.v2.source.LocalSource
 import com.microsoft.azure.kusto.ingest.v2.source.StreamSource
 import io.opentelemetry.api.common.Attributes
 import io.opentelemetry.api.trace.Span
+import io.opentelemetry.api.trace.SpanKind
+import io.opentelemetry.api.trace.StatusCode
 import io.opentelemetry.context.Context
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
@@ -135,7 +137,20 @@ internal object IngestRecorder {
 
         try {
             val r =
-                withContext(ActiveRecording(span, outcome)) {
+                withContext(
+                    ActiveRecording(
+                        span,
+                        outcome,
+                        telemetry,
+                        attrs,
+                        // Managed preparation/waits are outside a concrete child path.
+                        kind.takeUnless {
+                            clientKind ==
+                                IngestTelemetryAttributes
+                                    .CLIENT_MANAGED_STREAMING
+                        },
+                    ),
+                ) {
                     block(span, outcome)
                 }
             result = r
@@ -245,6 +260,17 @@ internal object IngestRecorder {
             telemetry.ingestDuration.record(durationMs, finalAttrs)
             telemetry.ingestCount.add(1, finalAttrs)
             telemetry.activeOperations.add(-1, attrs)
+            // Keep terminal failure labels off earlier successful/recovered stages.
+            outcome.timings.record(
+                telemetry,
+                attrs.toBuilder()
+                    .put(
+                        IngestTelemetryAttributes.INGEST_KIND,
+                        effectiveKind.toAttr(),
+                    )
+                    .put(IngestTelemetryAttributes.OUTCOME, outcomeAttr)
+                    .build(),
+            )
 
             // Source / compressed / wasted bytes — emit only when populated.
             if (outcome.bytesSource >= 0) {
@@ -307,7 +333,8 @@ internal object IngestRecorder {
     /**
      * Inner call made on behalf of an outer recorded operation: emit only a
      * child span (e.g. `kusto.ingest.streaming` per attempt) and share the
-     * outer accumulator. No metrics, so the operation is counted once.
+     * outer accumulator. No extra logical-call count/duration; stage timing
+     * contributes to the same outer call.
      */
     private suspend fun <T> recordNested(
         telemetry: IngestTelemetry,
@@ -329,7 +356,17 @@ internal object IngestRecorder {
         // The last path tried decides the reported kind, even if it fails.
         parent.outcome.kind = kind
         try {
-            return block(child, parent.outcome)
+            return withContext(
+                ActiveRecording(
+                    child,
+                    parent.outcome,
+                    telemetry,
+                    parent.attributes,
+                    kind,
+                ),
+            ) {
+                block(child, parent.outcome)
+            }
         } catch (ex: Exception) {
             if (!ex.isRecognizedCancellation()) {
                 telemetry.recordException(
@@ -352,24 +389,103 @@ internal object IngestRecorder {
         currentCoroutineContext()[ActiveRecording]?.outcome
 
     /**
-     * Captures failure context only; does not time stages or count extra calls.
-     * Preserves a nested failure's more specific stage and rethrows the error
-     * without changing SDK retry decisions or exception classification.
+     * Uses one wrapper for failure provenance and timing. Nested failure stages
+     * remain more specific; elapsed stage times are inclusive, not additive.
+     * Exceptions and SDK retry decisions are unchanged.
      */
     suspend fun <T> recordStage(
         stage: IngestFailureStage,
+        timingStage: IngestStage = stage.timingStage(),
         block: suspend () -> T,
     ): T {
         val outcome = currentOutcome() ?: return block()
         val recording = FailureRecording()
-        try {
-            return withContext(recording) { block() }
-        } catch (ex: Exception) {
-            val nested = outcome.failure
-            if (nested == null || !nested.appliesTo(ex)) {
-                outcome.failure = IngestFailure(ex, stage, recording.httpStatus)
+        return recordTiming(timingStage) {
+            try {
+                withContext(recording) { block() }
+            } catch (ex: Exception) {
+                val nested = outcome.failure
+                if (nested == null || !nested.appliesTo(ex)) {
+                    outcome.failure =
+                        IngestFailure(ex, stage, recording.httpStatus)
+                }
+                throw ex
             }
+        }
+    }
+
+    /**
+     * Scope only telemetry metadata; do not infer fallback from queued routing.
+     */
+    suspend fun <T> withAttempt(
+        phase: IngestAttemptPhase,
+        block: suspend () -> T,
+    ): T {
+        if (currentOutcome() == null) return block()
+        return withContext(AttemptRecording(phase)) { block() }
+    }
+
+    /**
+     * Time one execution once, then aggregate by bounded labels at call
+     * completion. Child spans retain individual executions; metrics contain
+     * per-call totals.
+     */
+    suspend fun <T> recordTiming(
+        stage: IngestStage,
+        phase: IngestAttemptPhase? = null,
+        block: suspend () -> T,
+    ): T {
+        val context = currentCoroutineContext()
+        val active = context[ActiveRecording] ?: return block()
+        val executionPhase =
+            phase
+                ?: context[AttemptRecording]?.phase
+                ?: IngestAttemptPhase.INITIAL
+        val key =
+            IngestTimingKey(
+                stage,
+                executionPhase,
+                active.kind,
+                IngestTelemetryAttributes.OUTCOME_SUCCESS,
+            )
+        val parentSpan = context[TimingRecording]?.span ?: active.span
+        val span =
+            active.telemetry.tracer
+                .spanBuilder("kusto.ingest.stage.${stage.value}")
+                .setParent(Context.root().with(parentSpan))
+                .setSpanKind(SpanKind.INTERNAL)
+                .setAllAttributes(key.attributes(active.attributes))
+                .startSpan()
+        val started = System.nanoTime()
+        var thrown: Exception? = null
+        try {
+            return withContext(TimingRecording(span)) { block() }
+        } catch (ex: Exception) {
+            thrown = ex
             throw ex
+        } finally {
+            val elapsed = System.nanoTime() - started
+            val outcome =
+                when {
+                    thrown == null ->
+                        IngestTelemetryAttributes.OUTCOME_SUCCESS
+                    thrown.isRecognizedCancellation() ->
+                        IngestTelemetryAttributes.OUTCOME_CANCELLED
+                    else -> IngestTelemetryAttributes.OUTCOME_FAILURE
+                }
+            active.outcome.timings.add(key.copy(outcome = outcome), elapsed)
+            span.setAttribute(IngestTelemetryAttributes.STAGE_OUTCOME, outcome)
+            if (
+                thrown != null &&
+                outcome == IngestTelemetryAttributes.OUTCOME_FAILURE
+            ) {
+                span.recordException(thrown)
+                span.setStatus(
+                    StatusCode.ERROR,
+                    thrown.message ?: "Stage failed",
+                )
+            }
+            span.end()
         }
     }
 
@@ -378,31 +494,24 @@ internal object IngestRecorder {
         currentCoroutineContext()[FailureRecording]?.httpStatus = status
     }
 
-    /** Records a blob upload duration, tagged with the target table. */
-    fun recordUpload(
-        telemetry: IngestTelemetry?,
-        database: String,
-        table: String,
-        durationMs: Double,
-    ) {
-        telemetry
-            ?.uploadDuration
-            ?.record(
-                durationMs,
-                Attributes.of(
-                    IngestTelemetryAttributes.DATABASE,
-                    database,
-                    IngestTelemetryAttributes.TABLE,
-                    table,
-                ),
-            )
-    }
-
     private class ActiveRecording(
         val span: Span,
         val outcome: OutcomeAccumulator,
+        val telemetry: IngestTelemetry,
+        val attributes: Attributes,
+        val kind: IngestKind?,
     ) : AbstractCoroutineContextElement(ActiveRecording) {
         companion object Key : CoroutineContext.Key<ActiveRecording>
+    }
+
+    private class TimingRecording(val span: Span) :
+        AbstractCoroutineContextElement(TimingRecording) {
+        companion object Key : CoroutineContext.Key<TimingRecording>
+    }
+
+    private class AttemptRecording(val phase: IngestAttemptPhase) :
+        AbstractCoroutineContextElement(AttemptRecording) {
+        companion object Key : CoroutineContext.Key<AttemptRecording>
     }
 
     private class FailureRecording(var httpStatus: Int? = null) :
@@ -412,6 +521,7 @@ internal object IngestRecorder {
 
     /** Mutable holder the inner block uses to report observed metrics. */
     class OutcomeAccumulator {
+        val timings = IngestTimings()
         var bytesSource: Long = -1
         var bytesCompressed: Long = -1
         var bytesWasted: Long = 0

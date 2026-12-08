@@ -87,6 +87,29 @@ object IngestTelemetryAttributes {
     val OUTCOME: AttributeKey<String> =
         AttributeKey.stringKey("kusto.ingest.outcome")
 
+    /** Bounded timed stage; distinct from terminal failure provenance. */
+    val STAGE: AttributeKey<String> =
+        AttributeKey.stringKey("kusto.ingest.stage")
+
+    /**
+     * Initial work, a managed-streaming retry, or post-failure queued fallback.
+     */
+    val ATTEMPT_PHASE: AttributeKey<String> =
+        AttributeKey.stringKey("kusto.ingest.attempt.phase")
+
+    /**
+     * Concrete stage path, or "shared" for managed preparation/inter-attempt
+     * work. Independent of the final logical-call path.
+     */
+    val STAGE_KIND: AttributeKey<String> =
+        AttributeKey.stringKey("kusto.ingest.stage.kind")
+
+    /**
+     * Stage execution outcome; independent of the final logical-call outcome.
+     */
+    val STAGE_OUTCOME: AttributeKey<String> =
+        AttributeKey.stringKey("kusto.ingest.stage.outcome")
+
     /** Suggestion ID emitted by the advisor (S1–S8). */
     val SUGGESTION_ID: AttributeKey<String> =
         AttributeKey.stringKey("kusto.advisor.suggestion_id")
