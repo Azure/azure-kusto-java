@@ -15,6 +15,7 @@ import com.microsoft.azure.kusto.ingest.v2.common.models.IngestKind
 import com.microsoft.azure.kusto.ingest.v2.common.models.IngestRequestPropertiesBuilder
 import com.microsoft.azure.kusto.ingest.v2.common.models.withFormatFromSource
 import com.microsoft.azure.kusto.ingest.v2.common.runWithRetry
+import com.microsoft.azure.kusto.ingest.v2.common.utils.SasRedactor
 import com.microsoft.azure.kusto.ingest.v2.models.IngestRequestProperties
 import com.microsoft.azure.kusto.ingest.v2.models.Status
 import com.microsoft.azure.kusto.ingest.v2.models.StatusResponse
@@ -159,12 +160,18 @@ internal constructor(
         try {
             streamingIngestClient.close()
         } catch (e: Exception) {
-            logger.warn("Error closing streaming ingest client", e)
+            logger.warn(
+                "Error closing streaming ingest client",
+                SasRedactor.redactThrowable(e),
+            )
         }
         try {
             queuedIngestClient.close()
         } catch (e: Exception) {
-            logger.warn("Error closing queued ingest client", e)
+            logger.warn(
+                "Error closing queued ingest client",
+                SasRedactor.redactThrowable(e),
+            )
         }
     }
 
@@ -339,7 +346,7 @@ internal constructor(
                     // Reset stream if possible for retry
                     logger.error(
                         "Exception while trying streaming ingest $retryNumber, retrying...",
-                        ex,
+                        SasRedactor.redactThrowable(ex),
                     )
                     resetLocalSourceIfPossible(source)
                 },
@@ -368,7 +375,7 @@ internal constructor(
         logger.warn(
             "Streaming ingestion failed, falling back to queued ingestion. Attempt: {}, Exception: {}",
             currentAttempt,
-            lastException?.message,
+            lastException?.message?.let { SasRedactor.redact(it) },
         )
         return invokeQueuedIngestionAsync(database, table, source, props)
     }
@@ -381,7 +388,10 @@ internal constructor(
                     stream.reset()
                 }
             } catch (e: Exception) {
-                logger.warn("Failed to reset stream for retry: {}", e.message)
+                logger.warn(
+                    "Failed to reset stream for retry: {}",
+                    SasRedactor.redact(e.message),
+                )
             }
         }
     }
@@ -418,8 +428,8 @@ internal constructor(
         }
         logger.error(
             "Permanent error occurred while trying streaming ingest, didn't switch to queued according to policy: {}",
-            ex.message,
-            ex,
+            SasRedactor.redact(ex.message),
+            SasRedactor.redactThrowable(ex),
         )
         return RetryDecision.Throw
     }
@@ -481,7 +491,10 @@ internal constructor(
                     ManagedStreamingErrorCategory.OTHER_ERRORS
                 },
             )
-        logger.warn("Streaming ingestion throttled: {}", ex.message)
+        logger.warn(
+            "Streaming ingestion throttled: {}",
+            SasRedactor.redact(ex.message),
+        )
         managedStreamingPolicy.streamingErrorCallback(
             source,
             database,
@@ -498,7 +511,10 @@ internal constructor(
         props: IngestRequestProperties?,
         ex: Exception,
     ) {
-        logger.error("Unexpected error occurred during streaming ingestion", ex)
+        logger.error(
+            "Unexpected error occurred during streaming ingestion",
+            SasRedactor.redactThrowable(ex),
+        )
 
         managedStreamingPolicy.streamingErrorCallback(
             source,
@@ -541,7 +557,7 @@ internal constructor(
                     } else {
                         "off"
                     },
-                    ex.message,
+                    SasRedactor.redact(ex.message),
                 )
 
                 failureDetails.errorCategory =
@@ -562,7 +578,7 @@ internal constructor(
             isTableConfigPreventsStreaming(ex) -> {
                 logger.info(
                     "Fallback to queued ingest due to a target table config, error: {}",
-                    ex.message,
+                    SasRedactor.redact(ex.message),
                 )
 
                 failureDetails.errorCategory =
@@ -583,7 +599,7 @@ internal constructor(
             isRequestPropertiesPreventsStreaming(ex) -> {
                 logger.info(
                     "Fallback to queued ingest due to request properties, error: {}",
-                    ex.message,
+                    SasRedactor.redact(ex.message),
                 )
 
                 failureDetails.errorCategory =
@@ -603,7 +619,7 @@ internal constructor(
             else -> {
                 logger.info(
                     "Don't fallback to queued ingest given this exception: {}",
-                    ex.message,
+                    SasRedactor.redact(ex.message),
                 )
 
                 failureDetails.errorCategory =

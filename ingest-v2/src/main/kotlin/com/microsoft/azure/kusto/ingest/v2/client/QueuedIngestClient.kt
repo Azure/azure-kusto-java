@@ -13,6 +13,7 @@ import com.microsoft.azure.kusto.ingest.v2.common.models.IngestKind
 import com.microsoft.azure.kusto.ingest.v2.common.models.IngestRequestPropertiesBuilder
 import com.microsoft.azure.kusto.ingest.v2.common.models.withFormatFromSource
 import com.microsoft.azure.kusto.ingest.v2.common.utils.IngestionResultUtils
+import com.microsoft.azure.kusto.ingest.v2.common.utils.SasRedactor
 import com.microsoft.azure.kusto.ingest.v2.infrastructure.HttpResponse
 import com.microsoft.azure.kusto.ingest.v2.models.Blob
 import com.microsoft.azure.kusto.ingest.v2.models.BlobStatus
@@ -26,6 +27,7 @@ import com.microsoft.azure.kusto.ingest.v2.source.IngestionSource
 import com.microsoft.azure.kusto.ingest.v2.source.LocalSource
 import com.microsoft.azure.kusto.ingest.v2.uploader.IUploader
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -316,7 +318,7 @@ internal constructor(
         } catch (e: Exception) {
             logger.warn(
                 "Failed to get max sources from configuration, using default",
-                e,
+                SasRedactor.redactThrowable(e),
             )
             MAX_BLOBS_PER_BATCH
         }
@@ -410,8 +412,29 @@ internal constructor(
         table: String,
     ): T {
         if (response.success) {
-            val ingestResponseBody = response.body()
-            return ingestResponseBody
+            try {
+                return response.body()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // The request may have been accepted, so the outcome is
+                // unknown. The decode error may quote the body; it is only
+                // kept as a (redacted) cause.
+                val message =
+                    buildUnreadableSuccessResponseMessage(
+                        database = database,
+                        table = table,
+                        status = response.status,
+                        error = e,
+                    )
+                logger.error(message)
+                throw IngestException(
+                    message = message,
+                    cause = e,
+                    failureCode = response.status,
+                    isPermanent = true,
+                )
+            }
         } else {
             if (response.status == HttpStatusCode.NotFound.value) {
                 val message =
@@ -426,9 +449,24 @@ internal constructor(
                     isPermanent = false,
                 )
             }
-            val nonSuccessResponseBody: T = response.body()
+            // Decoding can fail with a message that quotes the raw body, so
+            // keep the original only as a (redacted) cause.
+            var bodyDecodeError: Exception? = null
+            val nonSuccessResponseBody: Any? =
+                try {
+                    response.body()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    bodyDecodeError = e
+                    "<unreadable: ${e.javaClass.simpleName}>"
+                }
+            // An unreadable body means we can't tell whether an operation was
+            // created, so it must not be reported as N/A (= none created).
             val ingestResponseOperationId =
-                if (nonSuccessResponseBody is IngestResponse) {
+                if (bodyDecodeError != null) {
+                    UNKNOWN_OPERATION_ID
+                } else if (nonSuccessResponseBody is IngestResponse) {
                     if (
                         (nonSuccessResponseBody as IngestResponse)
                             .ingestionOperationId != null
@@ -444,16 +482,20 @@ internal constructor(
                     "N/A"
                 }
             val errorMessage =
-                "Failed to submit Queued ingestion to $database.$table. " +
-                    "Status: ${response.status}, Body: $nonSuccessResponseBody. " +
-                    "OperationId $ingestResponseOperationId"
+                buildSubmitFailureMessage(
+                    database = database,
+                    table = table,
+                    status = response.status,
+                    responseBody = nonSuccessResponseBody,
+                    operationId = ingestResponseOperationId,
+                )
             logger.error(
                 "Queued ingestion failed with response: {}",
                 errorMessage,
             )
             throw IngestException(
                 message = errorMessage,
-                cause = RuntimeException(errorMessage),
+                cause = bodyDecodeError ?: RuntimeException(errorMessage),
                 isPermanent = true,
             )
         }
@@ -490,13 +532,18 @@ internal constructor(
             ) {
                 val ingestStatusResponse = response.body()
                 logger.debug(
-                    "Successfully retrieved summary for operation: {} and details: {}",
+                    "Successfully retrieved summary for operation: {}, status: {}, details count: {}",
                     operationId,
-                    ingestStatusResponse,
+                    ingestStatusResponse.status,
+                    ingestStatusResponse.details?.size ?: 0,
                 )
                 return ingestStatusResponse
             } else {
-                logger.error(response.toString())
+                logger.error(
+                    "Failed to retrieve ingestion status for operation: {}. Status: {}",
+                    operationId,
+                    response.status,
+                )
                 val ingestStatusFailure: StatusResponse = response.body()
                 // check if it is a permanent failure from status
                 val transientFailures =
@@ -536,11 +583,11 @@ internal constructor(
         } catch (e: Exception) {
             logger.error(
                 "Exception occurred while getting ingestion summary for operation: $operationId",
-                e,
+                SasRedactor.redactThrowable(e),
             )
             if (e is IngestException) throw e
             throw IngestException(
-                "Failed to get ingestion summary: ${e.message}",
+                "Failed to get ingestion summary: ${SasRedactor.redact(e.message)}",
                 e,
             )
         }
@@ -557,9 +604,10 @@ internal constructor(
             val statusResponse =
                 getIngestionDetails(database, table, operationId, true)
             logger.debug(
-                "Forcing detailed status retrieval for operation: {} returning {}",
+                "Forcing detailed status retrieval for operation: {} returning status: {}, details count: {}",
                 operationId,
-                statusResponse,
+                statusResponse.status,
+                statusResponse.details?.size ?: 0,
             )
             return statusResponse
         }
@@ -640,9 +688,10 @@ internal constructor(
 
         if (result != null) {
             logger.debug(
-                "Finished polling ingestion status for operation: {}, result: {}",
+                "Finished polling ingestion status for operation: {}, status: {}, details count: {}",
                 operationId,
-                result,
+                result.status,
+                result.details?.size ?: 0,
             )
             result.status?.failed?.let {
                 if (it >= 1) {
@@ -686,9 +735,11 @@ internal constructor(
             ->
             buildString {
                 append("Error ingesting blob with $sourceId. ")
-                if (!details.isNullOrBlank()) append("ErrorDetails: $details. ")
+                if (!details.isNullOrBlank()) {
+                    append("ErrorDetails: ${SasRedactor.redact(details)}. ")
+                }
                 if (!errorCode.isNullOrBlank()) {
-                    append("ErrorCode: $errorCode. ")
+                    append("ErrorCode: ${SasRedactor.redact(errorCode)}. ")
                 }
                 if (status != null) append("Status: ${status.value}. ")
                 if (lastUpdateTime != null) {
@@ -703,3 +754,35 @@ internal constructor(
         }
     }
 }
+
+/**
+ * Builds the message of a failed queued ingestion submission. The message must
+ * keep `Status: <code>` and end with `OperationId <id>`, since callers parse
+ * them; the response body is redacted as it may echo blob URLs with SAS tokens.
+ */
+/**
+ * Operation id reported when the service response could not be read, so it is
+ * unknown whether an operation was created ("N/A" means none was created).
+ */
+internal const val UNKNOWN_OPERATION_ID = "unknown"
+
+internal fun buildUnreadableSuccessResponseMessage(
+    database: String,
+    table: String,
+    status: Int,
+    error: Throwable,
+): String =
+    "Queued ingestion to $database.$table returned an unreadable response " +
+        "(${error.javaClass.simpleName}); the ingestion outcome is unknown. " +
+        "Status: $status. OperationId $UNKNOWN_OPERATION_ID"
+
+internal fun buildSubmitFailureMessage(
+    database: String,
+    table: String,
+    status: Int,
+    responseBody: Any?,
+    operationId: String?,
+): String =
+    "Failed to submit Queued ingestion to $database.$table. " +
+        "Status: $status, Body: ${SasRedactor.redact(responseBody)}. " +
+        "OperationId ${operationId?.takeIf { it.isNotBlank() } ?: "N/A"}"

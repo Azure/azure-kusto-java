@@ -6,6 +6,7 @@ import com.azure.core.credential.TokenCredential
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
 import com.microsoft.azure.kusto.ingest.v2.common.models.ClientDetails
 import com.microsoft.azure.kusto.ingest.v2.common.models.S2SToken
+import com.microsoft.azure.kusto.ingest.v2.common.utils.SasRedactor
 import com.microsoft.azure.kusto.ingest.v2.infrastructure.HttpResponse
 import com.microsoft.azure.kusto.ingest.v2.models.ConfigurationResponse
 import io.ktor.http.HttpStatusCode
@@ -41,11 +42,18 @@ class ConfigurationClient(
                 logger.info(
                     "Successfully retrieved configuration details from $dmUrl with status: ${configurationHttpResponse.status}",
                 )
+                val configuration = configurationHttpResponse.body()
+                // Container paths carry SAS tokens, so only log safe facts
+                val containerSettings = configuration.containerSettings
                 logger.debug(
-                    "Configuration details: {}",
-                    configurationHttpResponse.body(),
+                    "Configuration details: containers: {}, lakeFolders: {}, preferredUploadMethod: {}, refreshInterval: {}, ingestionSettings: {}",
+                    containerSettings?.containers?.size ?: 0,
+                    containerSettings?.lakeFolders?.size ?: 0,
+                    containerSettings?.preferredUploadMethod,
+                    containerSettings?.refreshInterval,
+                    configuration.ingestionSettings,
                 )
-                return configurationHttpResponse.body()
+                return configuration
             } else if (
                 configurationHttpResponse.status ==
                 HttpStatusCode.NotFound.value
@@ -69,10 +77,12 @@ class ConfigurationClient(
                     isPermanent = false,
                 )
             } else {
-                val configurationResponseBody = configurationHttpResponse.body()
+                // The body may contain container URLs with SAS tokens; it is
+                // still read so that unreadable responses fail as before.
+                configurationHttpResponse.body()
                 val message =
-                    "Failed to retrieve configuration details from $baseUrl.Status: ${configurationHttpResponse.status}, " +
-                        "Body: $configurationResponseBody"
+                    "Failed to retrieve configuration details from $baseUrl.Status: ${configurationHttpResponse.status} " +
+                        "(${SasRedactor.redact(configurationHttpResponse.response.status.description)})"
                 logger.error("{}", message)
                 throw IngestException(
                     message = message,

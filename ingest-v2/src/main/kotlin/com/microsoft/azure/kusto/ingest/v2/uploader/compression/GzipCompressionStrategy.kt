@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 package com.microsoft.azure.kusto.ingest.v2.uploader.compression
 
+import com.microsoft.azure.kusto.ingest.v2.common.utils.SasRedactor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.slf4j.Logger
@@ -105,7 +106,10 @@ class GzipCompressionStrategy : CompressionStrategy {
 
                 ByteArrayInputStream(compressedBytes)
             } catch (e: IOException) {
-                logger.error("GZIP compression failed: {}", e.message)
+                logger.error(
+                    "GZIP compression failed: {}",
+                    SasRedactor.redact(e.message),
+                )
                 throw CompressionException(
                     "Failed to compress stream using GZIP",
                     e,
@@ -113,7 +117,7 @@ class GzipCompressionStrategy : CompressionStrategy {
             } catch (e: OutOfMemoryError) {
                 logger.error(
                     "GZIP compression failed due to memory constraints: {}",
-                    e.message,
+                    SasRedactor.redact(e.message),
                 )
                 throw CompressionException(
                     "Insufficient memory to compress stream of estimated size: $estimatedSize bytes",

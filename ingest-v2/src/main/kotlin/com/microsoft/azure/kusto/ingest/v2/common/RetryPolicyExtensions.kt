@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 package com.microsoft.azure.kusto.ingest.v2.common
 
+import com.microsoft.azure.kusto.ingest.v2.common.utils.SasRedactor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 
@@ -41,14 +42,14 @@ suspend fun <T> IngestRetryPolicy.runWithRetry(
             when (decision) {
                 RetryDecision.Throw -> {
                     tracer?.invoke(
-                        "Decision to throw on attempt $attempt. Is Permanent: $isPermanent. Exception: ${ex.message}",
+                        "Decision to throw on attempt $attempt. Is Permanent: $isPermanent. Exception: ${SasRedactor.redact(ex.message)}",
                     )
                     throw ex
                 }
 
                 RetryDecision.Break -> {
                     tracer?.invoke(
-                        "Breaking out of retry loop early, on attempt $attempt. Exception: ${ex.message}",
+                        "Breaking out of retry loop early, on attempt $attempt. Exception: ${SasRedactor.redact(ex.message)}",
                     )
                     return null
                 }
@@ -57,13 +58,13 @@ suspend fun <T> IngestRetryPolicy.runWithRetry(
                     val (shouldRetry, delayDuration) = this.moveNext(attempt)
                     if (!shouldRetry) {
                         tracer?.invoke(
-                            "Retry policy exhausted on attempt $attempt. No more retries will be attempted. throwOnExhaustedRetries: $throwOnExhaustedRetries. Exception: ${ex.message}",
+                            "Retry policy exhausted on attempt $attempt. No more retries will be attempted. throwOnExhaustedRetries: $throwOnExhaustedRetries. Exception: ${SasRedactor.redact(ex.message)}",
                         )
                         if (throwOnExhaustedRetries) throw ex
                         return null
                     }
                     tracer?.invoke(
-                        "Transient error occurred: ${ex.message}. Retrying attempt $attempt.",
+                        "Transient error occurred: ${SasRedactor.redact(ex.message)}. Retrying attempt $attempt.",
                     )
                     if (decision != RetryDecision.ContinueWithoutDelay) {
                         if (delayDuration.toMillis() > 0) {
