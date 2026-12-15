@@ -686,5 +686,17 @@ class StringUtilsTest {
         assertEquals("[\"a'\\\"]; .drop table t\"]", StringUtils.normalizeEntityName("a'\"]; .drop table t"));
         assertEquals("['a\\\\']", StringUtils.normalizeEntityName("a\\"));
         assertEquals("['already']", StringUtils.normalizeEntityName("['already']"));
+        assertEquals("[\"it's\"]", StringUtils.normalizeEntityName("[\"it's\"]"));
+        assertEquals("['a\\'b']", StringUtils.normalizeEntityName("['a\\'b']"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"['t'] | take 1", "['t']; .drop table x", "[t]", "['t'", "['a'b']", "[\"a\"b\"]", "['t']['u']", "['a\\']"})
+    @DisplayName("normalizeEntityName should quote inputs that are not a single well-formed bracketed identifier")
+    void normalizeEntityName_MalformedBracketInput_IsQuoted(String input) {
+        String result = StringUtils.normalizeEntityName(input);
+        assertNotEquals(input, result);
+        assertTrue(result.startsWith("[\"") || result.startsWith("['"));
+        assertEquals(result, StringUtils.normalizeEntityName(result));
     }
 }

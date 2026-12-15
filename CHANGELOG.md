@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Streaming queries with `client_max_redirect_count` set now only follow redirects to the same scheme, host and port as the original request. Redirects to any other origin are not followed and raise a `DataServiceException`, since the original request, including its credentials, would be sent to the new location.
+- `StringUtils.normalizeEntityName` now escapes quotes and backslashes in names, and only passes input through unchanged when it is exactly one well-formed `['...']` or `["..."]` identifier.
+
 ## [8.0.3] - 2026-12-08
 
 ### Fixed

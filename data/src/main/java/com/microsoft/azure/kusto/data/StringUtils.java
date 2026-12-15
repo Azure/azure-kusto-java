@@ -1,11 +1,16 @@
 package com.microsoft.azure.kusto.data;
 
+import java.util.regex.Pattern;
+
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 public class StringUtils {
 
     public static final String EMPTY = "";
+
+    // A single, well-formed ['...'] or ["..."] identifier whose content contains no unescaped quote of the same kind
+    private static final Pattern BRACKET_QUOTED_IDENTIFIER = Pattern.compile("\\[(?:'(?:[^'\\\\]|\\\\.)*'|\"(?:[^\"\\\\]|\\\\.)*\")\\]", Pattern.DOTALL);
 
     private StringUtils() {
         // Hide constructor for static class
@@ -26,7 +31,7 @@ public class StringUtils {
     public static String normalizeEntityName(String name) {
         if (isBlank(name)) {
             return name;
-        } else if (name.startsWith("[")) {
+        } else if (BRACKET_QUOTED_IDENTIFIER.matcher(name).matches()) {
             return name;
         }
 
