@@ -695,8 +695,17 @@ class StringUtilsTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"['T\\x41']", "['\\a\\b\\f\\v\\t']", "['\\U0001F600']", "[\"\\x7e\\\"\"]", "['\\0']", "['\\7a']", "['\\101']",
+            "['\\377']", "['\\400']", "['\\12z']"})
+    @DisplayName("normalizeEntityName should pass through bracketed names using any valid KQL escape")
+    void normalizeEntityName_ValidKqlEscapes_PassThrough(String input) {
+        assertEquals(input, StringUtils.normalizeEntityName(input));
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"['t'] | take 1", "['t']; .drop table x", "[t]", "['t'", "['a'b']", "[\"a\"b\"]", "['t']['u']", "['a\\']",
-            "['name\\q']", "['a\nb']", "[\"a\rb\"]", "['a\\u12']", "['a\\u12G4']", "['a\\u\uFF10\uFF10\uFF10\uFF10']"})
+            "['name\\q']", "['a\nb']", "[\"a\rb\"]", "['a\\u12']", "['a\\u12G4']", "['a\\u\uFF10\uFF10\uFF10\uFF10']",
+            "['T\\x4']", "['T\\xG1']", "['\\U0001F60']", "['\\U0001F60G']", "['\\8']", "['\\9a']", "['\\x41\\']"})
     @DisplayName("normalizeEntityName should quote inputs that are not a single well-formed bracketed identifier")
     void normalizeEntityName_MalformedBracketInput_IsQuoted(String input) {
         String result = StringUtils.normalizeEntityName(input);
