@@ -1,16 +1,11 @@
 package com.microsoft.azure.kusto.data;
 
-import java.util.regex.Pattern;
-
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 public class StringUtils {
 
     public static final String EMPTY = "";
-
-    // A single, well-formed ['...'] or ["..."] identifier whose content contains no unescaped quote of the same kind
-    private static final Pattern BRACKET_QUOTED_IDENTIFIER = Pattern.compile("\\[(?:'(?:[^'\\\\]|\\\\.)*'|\"(?:[^\"\\\\]|\\\\.)*\")\\]", Pattern.DOTALL);
 
     private StringUtils() {
         // Hide constructor for static class
@@ -29,18 +24,70 @@ public class StringUtils {
     }
 
     public static String normalizeEntityName(String name) {
-        if (isBlank(name)) {
-            return name;
-        } else if (BRACKET_QUOTED_IDENTIFIER.matcher(name).matches()) {
+        if (isBlank(name) || isBracketQuotedIdentifier(name)) {
             return name;
         }
 
-        String escaped = name.replace("\\", "\\\\");
-        if (!name.contains("'")) {
-            return "['" + escaped + "']";
-        } else {
-            return "[\"" + escaped.replace("\"", "\\\"") + "\"]";
+        char quote = name.indexOf('\'') < 0 ? '\'' : '"';
+        StringBuilder sb = new StringBuilder(name.length() + 8).append('[').append(quote);
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c == '\\' || c == quote) {
+                sb.append('\\').append(c);
+            } else if (c == '\n') {
+                sb.append("\\n");
+            } else if (c == '\r') {
+                sb.append("\\r");
+            } else {
+                sb.append(c);
+            }
         }
+        return sb.append(quote).append(']').toString();
+    }
+
+    /**
+     * Returns true if the value is exactly one well-formed ['...'] or ["..."] identifier: no unescaped enclosing quote
+     * or raw line break inside, and only KQL string escapes (backslash followed by one of
+     * {@code \ ' " t n r}, or {@code u} and four hex digits).
+     */
+    private static boolean isBracketQuotedIdentifier(String value) {
+        int length = value.length();
+        if (length < 4 || value.charAt(0) != '[' || value.charAt(length - 1) != ']') {
+            return false;
+        }
+
+        char quote = value.charAt(1);
+        if ((quote != '\'' && quote != '"') || value.charAt(length - 2) != quote) {
+            return false;
+        }
+
+        int end = length - 2;
+        for (int i = 2; i < end; i++) {
+            char c = value.charAt(i);
+            if (c == quote || c == '\n' || c == '\r') {
+                return false;
+            }
+            if (c == '\\') {
+                if (++i >= end) {
+                    return false;
+                }
+                char escaped = value.charAt(i);
+                if (escaped == 'u') {
+                    if (i + 4 >= end) {
+                        return false;
+                    }
+                    for (int k = 1; k <= 4; k++) {
+                        if ("0123456789abcdefABCDEF".indexOf(value.charAt(i + k)) < 0) {
+                            return false;
+                        }
+                    }
+                    i += 4;
+                } else if ("\\'\"tnr".indexOf(escaped) < 0) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     /**
