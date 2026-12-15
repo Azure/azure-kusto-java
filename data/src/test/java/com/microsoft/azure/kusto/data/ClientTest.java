@@ -2,6 +2,7 @@ package com.microsoft.azure.kusto.data;
 
 import com.microsoft.azure.kusto.data.auth.ConnectionStringBuilder;
 import com.microsoft.azure.kusto.data.exceptions.DataServiceException;
+import com.microsoft.azure.kusto.data.exceptions.KustoClientInvalidConnectionStringException;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.DisplayName;
@@ -12,6 +13,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URISyntaxException;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -49,6 +52,65 @@ class ClientTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"/redirected", "http://untrusted.example.com/redirected"})
+    void testStreamingQueryRedirectOnlyFollowsTrustedTargets(String location) throws Exception {
+        AtomicInteger redirectedRequests = new AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
+        server.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            byte[] body = "{\"error\":{\"code\":\"redirect\"}}".getBytes(StandardCharsets.UTF_8);
+            int responseCode;
+            if (path.equals("/redirected")) {
+                redirectedRequests.incrementAndGet();
+                exchange.getResponseHeaders().set("Content-Encoding", "identity");
+                responseCode = 200;
+            } else if (path.equals("/v1/rest/auth/metadata")) {
+                responseCode = 404;
+            } else {
+                responseCode = 302;
+                exchange.getResponseHeaders().set("Location", location);
+            }
+            exchange.sendResponseHeaders(responseCode, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.start();
+        try {
+            String cluster = "http://localhost:" + server.getAddress().getPort();
+            StreamingClient client = ClientFactory.createStreamingClient(ConnectionStringBuilder.createWithAadAccessTokenAuthentication(cluster, "test-token"));
+            ClientRequestProperties properties = new ClientRequestProperties();
+            properties.setOption(ClientRequestProperties.OPTION_CLIENT_MAX_REDIRECT_COUNT, 1);
+            if (location.startsWith("/")) {
+                client.executeStreamingQuery("db", "table", properties).close();
+                Assertions.assertEquals(1, redirectedRequests.get());
+            } else {
+                Exception e = Assertions.assertThrows(Exception.class, () -> client.executeStreamingQuery("db", "table", properties));
+                Assertions.assertTrue(hasCause(e, KustoClientInvalidConnectionStringException.class));
+                Assertions.assertEquals(0, redirectedRequests.get());
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static boolean hasCause(Throwable t, Class<? extends Throwable> type) {
+        for (; t != null; t = t.getCause()) {
+            if (type.isInstance(t)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Test
+    void testResolveRedirectUriRejectsInsecureTargets() throws IOException {
+        URL https = new URL("https://cluster.kusto.windows.net/v1/rest/query");
+        Assertions.assertEquals("https://cluster.kusto.windows.net/other", BaseClient.resolveRedirectUri(https, "/other").toString());
+        Assertions.assertThrows(DataServiceException.class, () -> BaseClient.resolveRedirectUri(https, "http://cluster.kusto.windows.net/other"));
+        Assertions.assertThrows(DataServiceException.class, () -> BaseClient.resolveRedirectUri(https, "file:///etc/passwd"));
     }
 
     @Test

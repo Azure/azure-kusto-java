@@ -5,6 +5,7 @@ package com.microsoft.azure.kusto.data;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -217,6 +218,14 @@ class ClientImpl extends BaseClient {
                 .then(getAuthorizationHeaderValueAsync()
                         .doOnNext(requestBuilder::withAuthorization)
                         .thenReturn(new KustoRequestContext(kr, requestBuilder.build())));
+    }
+
+    @Override
+    protected Mono<Void> validateRedirectTargetAsync(URI redirectUri) {
+        return CloudInfo.retrieveCloudInfoForClusterAsync(clusterUrl, this.httpClient)
+                .map(CloudInfo::getLoginEndpoint)
+                .doOnNext(loginEndpoint -> KustoTrustedEndpoints.validateTrustedEndpoint(redirectUri, loginEndpoint))
+                .then();
     }
 
     private Mono<Void> validateEndpointAsync() {

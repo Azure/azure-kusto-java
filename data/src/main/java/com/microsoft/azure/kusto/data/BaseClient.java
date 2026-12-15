@@ -4,6 +4,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.lang.invoke.MethodHandles;
+import java.net.URI;
+import java.net.URISyntaxException;
+import java.net.URL;
 import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
@@ -114,11 +117,14 @@ public abstract class BaseClient implements Client, StreamingClient {
                         return redirectLocation
                                 .filter(location -> !location.getValue().equals(request.getUrl().toString()))
                                 .map(location -> {
-                                    HttpRequest redirectRequest = HttpRequestBuilder
-                                            .fromExistingRequest(request)
-                                            .withURL(location.getValue())
-                                            .build();
-                                    return postToStreamingOutputAsync(redirectRequest, timeoutMs, currentRedirectCounter + 1, maxRedirectCount);
+                                    URI redirectUri = resolveRedirectUri(request.getUrl(), location.getValue());
+                                    return validateRedirectTargetAsync(redirectUri).then(Mono.defer(() -> {
+                                        HttpRequest redirectRequest = HttpRequestBuilder
+                                                .fromExistingRequest(request)
+                                                .withURL(redirectUri.toString())
+                                                .build();
+                                        return postToStreamingOutputAsync(redirectRequest, timeoutMs, currentRedirectCounter + 1, maxRedirectCount);
+                                    }));
                                 })
                                 .orElseThrow(() -> createExceptionFromResponse(request.getUrl().toString(), httpResponse, null, state.getErrorFromResponse()));
                     }
@@ -182,6 +188,35 @@ public abstract class BaseClient implements Client, StreamingClient {
                 httpResponse.close();
             }
         }
+    }
+
+    /**
+     * Resolves the redirect location against the original request URL. Redirects that downgrade the scheme
+     * (e.g. https to http) or use a non-http(s) scheme are rejected, since the original request headers
+     * (including authorization) are replayed to the redirect target.
+     */
+    static URI resolveRedirectUri(URL originalUrl, String location) {
+        URI redirectUri;
+        try {
+            redirectUri = originalUrl.toURI().resolve(location);
+        } catch (URISyntaxException | IllegalArgumentException e) {
+            throw new DataServiceException(originalUrl.toString(), "Invalid redirect location received from the service", e, true);
+        }
+
+        String scheme = redirectUri.getScheme();
+        boolean isHttps = "https".equalsIgnoreCase(scheme);
+        boolean isHttp = "http".equalsIgnoreCase(scheme);
+        if (redirectUri.getHost() == null || !(isHttps || (isHttp && "http".equalsIgnoreCase(originalUrl.getProtocol())))) {
+            throw new DataServiceException(originalUrl.toString(), "Refusing to follow redirect to an unsupported or insecure location", true);
+        }
+        return redirectUri;
+    }
+
+    /**
+     * Hook for validating that a redirect target may receive the original request (including its credentials).
+     */
+    protected Mono<Void> validateRedirectTargetAsync(URI redirectUri) {
+        return Mono.empty();
     }
 
     private static boolean shouldPostToOriginalUrlDueToRedirect(int status, int redirectCount, int maxRedirectCount) {
