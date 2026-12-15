@@ -118,13 +118,11 @@ public abstract class BaseClient implements Client, StreamingClient {
                                 .filter(location -> !location.getValue().equals(request.getUrl().toString()))
                                 .map(location -> {
                                     URI redirectUri = resolveRedirectUri(request.getUrl(), location.getValue());
-                                    return validateRedirectTargetAsync(redirectUri).then(Mono.defer(() -> {
-                                        HttpRequest redirectRequest = HttpRequestBuilder
-                                                .fromExistingRequest(request)
-                                                .withURL(redirectUri.toString())
-                                                .build();
-                                        return postToStreamingOutputAsync(redirectRequest, timeoutMs, currentRedirectCounter + 1, maxRedirectCount);
-                                    }));
+                                    HttpRequest redirectRequest = HttpRequestBuilder
+                                            .fromExistingRequest(request)
+                                            .withURL(redirectUri.toString())
+                                            .build();
+                                    return postToStreamingOutputAsync(redirectRequest, timeoutMs, currentRedirectCounter + 1, maxRedirectCount);
                                 })
                                 .orElseThrow(() -> createExceptionFromResponse(request.getUrl().toString(), httpResponse, null, state.getErrorFromResponse()));
                     }
@@ -191,32 +189,37 @@ public abstract class BaseClient implements Client, StreamingClient {
     }
 
     /**
-     * Resolves the redirect location against the original request URL. Redirects that downgrade the scheme
-     * (e.g. https to http) or use a non-http(s) scheme are rejected, since the original request headers
-     * (including authorization) are replayed to the redirect target.
+     * Resolves the redirect location against the original request URL. Since the original request (including its
+     * Authorization header) is replayed to the redirect target, only same-origin redirects (identical scheme, host
+     * and port) are followed; any other redirect is rejected.
      */
     static URI resolveRedirectUri(URL originalUrl, String location) {
+        URI originalUri;
         URI redirectUri;
         try {
-            redirectUri = originalUrl.toURI().resolve(location);
+            originalUri = originalUrl.toURI();
+            redirectUri = originalUri.resolve(location);
         } catch (URISyntaxException | IllegalArgumentException e) {
             throw new DataServiceException(originalUrl.toString(), "Invalid redirect location received from the service", e, true);
         }
 
-        String scheme = redirectUri.getScheme();
-        boolean isHttps = "https".equalsIgnoreCase(scheme);
-        boolean isHttp = "http".equalsIgnoreCase(scheme);
-        if (redirectUri.getHost() == null || !(isHttps || (isHttp && "http".equalsIgnoreCase(originalUrl.getProtocol())))) {
-            throw new DataServiceException(originalUrl.toString(), "Refusing to follow redirect to an unsupported or insecure location", true);
+        if (!isSameOrigin(originalUri, redirectUri)) {
+            throw new DataServiceException(originalUrl.toString(), "Refusing to follow redirect to a different origin", true);
         }
         return redirectUri;
     }
 
-    /**
-     * Hook for validating that a redirect target may receive the original request (including its credentials).
-     */
-    protected Mono<Void> validateRedirectTargetAsync(URI redirectUri) {
-        return Mono.empty();
+    private static boolean isSameOrigin(URI a, URI b) {
+        return a.getScheme() != null && a.getScheme().equalsIgnoreCase(b.getScheme())
+                && a.getHost() != null && a.getHost().equalsIgnoreCase(b.getHost())
+                && effectivePort(a) == effectivePort(b);
+    }
+
+    private static int effectivePort(URI uri) {
+        if (uri.getPort() != -1) {
+            return uri.getPort();
+        }
+        return "https".equalsIgnoreCase(uri.getScheme()) ? 443 : "http".equalsIgnoreCase(uri.getScheme()) ? 80 : -1;
     }
 
     private static boolean shouldPostToOriginalUrlDueToRedirect(int status, int redirectCount, int maxRedirectCount) {

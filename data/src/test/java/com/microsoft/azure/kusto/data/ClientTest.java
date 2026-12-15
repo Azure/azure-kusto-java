@@ -2,7 +2,6 @@ package com.microsoft.azure.kusto.data;
 
 import com.microsoft.azure.kusto.data.auth.ConnectionStringBuilder;
 import com.microsoft.azure.kusto.data.exceptions.DataServiceException;
-import com.microsoft.azure.kusto.data.exceptions.KustoClientInvalidConnectionStringException;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.DisplayName;
@@ -55,8 +54,8 @@ class ClientTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"/redirected", "http://untrusted.example.com/redirected"})
-    void testStreamingQueryRedirectOnlyFollowsTrustedTargets(String location) throws Exception {
+    @ValueSource(strings = {"/redirected", "http://untrusted.example.com/redirected", "http://127.0.0.1:1/redirected"})
+    void testStreamingQueryRedirectOnlyFollowsSameOrigin(String location) throws Exception {
         AtomicInteger redirectedRequests = new AtomicInteger();
         HttpServer server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
         server.createContext("/", exchange -> {
@@ -88,7 +87,7 @@ class ClientTest {
                 Assertions.assertEquals(1, redirectedRequests.get());
             } else {
                 Exception e = Assertions.assertThrows(Exception.class, () -> client.executeStreamingQuery("db", "table", properties));
-                Assertions.assertTrue(hasCause(e, KustoClientInvalidConnectionStringException.class));
+                Assertions.assertTrue(hasCauseWithMessage(e, "different origin"));
                 Assertions.assertEquals(0, redirectedRequests.get());
             }
         } finally {
@@ -96,9 +95,9 @@ class ClientTest {
         }
     }
 
-    private static boolean hasCause(Throwable t, Class<? extends Throwable> type) {
+    private static boolean hasCauseWithMessage(Throwable t, String message) {
         for (; t != null; t = t.getCause()) {
-            if (type.isInstance(t)) {
+            if (t.getMessage() != null && t.getMessage().contains(message)) {
                 return true;
             }
         }
@@ -106,11 +105,19 @@ class ClientTest {
     }
 
     @Test
-    void testResolveRedirectUriRejectsInsecureTargets() throws IOException {
+    void testResolveRedirectUriOnlyAllowsSameOrigin() throws IOException {
         URL https = new URL("https://cluster.kusto.windows.net/v1/rest/query");
         Assertions.assertEquals("https://cluster.kusto.windows.net/other", BaseClient.resolveRedirectUri(https, "/other").toString());
-        Assertions.assertThrows(DataServiceException.class, () -> BaseClient.resolveRedirectUri(https, "http://cluster.kusto.windows.net/other"));
-        Assertions.assertThrows(DataServiceException.class, () -> BaseClient.resolveRedirectUri(https, "file:///etc/passwd"));
+        Assertions.assertEquals("https://CLUSTER.kusto.windows.net:443/other",
+                BaseClient.resolveRedirectUri(https, "https://CLUSTER.kusto.windows.net:443/other").toString());
+        for (String location : new String[] {
+                "http://cluster.kusto.windows.net/other",
+                "https://other.kusto.windows.net/other",
+                "https://cluster.kusto.windows.net:8443/other",
+                "//attacker.example.com/other",
+                "file:///etc/passwd"}) {
+            Assertions.assertThrows(DataServiceException.class, () -> BaseClient.resolveRedirectUri(https, location), location);
+        }
     }
 
     @Test
