@@ -678,4 +678,13 @@ class StringUtilsTest {
         assertEquals(expectedComplex, StringUtils.unescapeJava(complex));
     }
 
+    @Test
+    @DisplayName("normalizeEntityName should quote and escape names")
+    void normalizeEntityName_QuotesAndEscapes() {
+        assertEquals("['table']", StringUtils.normalizeEntityName("table"));
+        assertEquals("[\"it's\"]", StringUtils.normalizeEntityName("it's"));
+        assertEquals("[\"a'\\\"]; .drop table t\"]", StringUtils.normalizeEntityName("a'\"]; .drop table t"));
+        assertEquals("['a\\\\']", StringUtils.normalizeEntityName("a\\"));
+        assertEquals("['already']", StringUtils.normalizeEntityName("['already']"));
+    }
 }

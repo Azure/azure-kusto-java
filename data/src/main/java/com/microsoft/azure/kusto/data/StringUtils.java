@@ -28,10 +28,13 @@ public class StringUtils {
             return name;
         } else if (name.startsWith("[")) {
             return name;
-        } else if (!name.contains("'")) {
-            return "['" + name + "']";
+        }
+
+        String escaped = name.replace("\\", "\\\\");
+        if (!name.contains("'")) {
+            return "['" + escaped + "']";
         } else {
-            return "[\"" + name + "\"]";
+            return "[\"" + escaped.replace("\"", "\\\"") + "\"]";
         }
     }
 
