@@ -102,7 +102,12 @@ public abstract class BaseClient implements Client, StreamingClient {
         return Utils.getResponseBody(httpResponse)
                 .flatMap(content -> {
                     state.setErrorFromResponse(content);
-                    if (content.isEmpty() || content.equals("{}")) {
+                    Optional<HttpHeader> redirectLocation = shouldPostToOriginalUrlDueToRedirect(
+                            httpResponse.getStatusCode(), currentRedirectCounter, maxRedirectCount)
+                                    ? Optional.ofNullable(httpResponse.getHeaders().get(HttpHeaderName.LOCATION))
+                                            .filter(location -> !location.getValue().equals(request.getUrl().toString()))
+                                    : Optional.empty();
+                    if (!redirectLocation.isPresent() && (content.isEmpty() || content.equals("{}"))) {
                         throw new DataServiceException(request.getUrl().toString(),
                                 "postToStreamingOutputAsync failed to get or decompress response body.",
                                 true);
@@ -112,20 +117,13 @@ public abstract class BaseClient implements Client, StreamingClient {
                     // handled
                     httpResponse.close();
 
-                    if (shouldPostToOriginalUrlDueToRedirect(httpResponse.getStatusCode(), currentRedirectCounter, maxRedirectCount)) {
-                        Optional<HttpHeader> redirectLocation = Optional.ofNullable(httpResponse.getHeaders().get(HttpHeaderName.LOCATION));
-
-                        return redirectLocation
-                                .filter(location -> !location.getValue().equals(request.getUrl().toString()))
-                                .map(location -> {
-                                    URI redirectUri = resolveRedirectUri(request.getUrl(), location.getValue());
-                                    HttpRequest redirectRequest = HttpRequestBuilder
-                                            .fromExistingRequest(request)
-                                            .withURL(redirectUri.toString())
-                                            .build();
-                                    return postToStreamingOutputAsync(redirectRequest, timeoutMs, currentRedirectCounter + 1, maxRedirectCount);
-                                })
-                                .orElseThrow(() -> createExceptionFromResponse(request.getUrl().toString(), httpResponse, null, state.getErrorFromResponse()));
+                    if (redirectLocation.isPresent()) {
+                        URI redirectUri = resolveRedirectUri(request.getUrl(), redirectLocation.get().getValue());
+                        HttpRequest redirectRequest = HttpRequestBuilder
+                                .fromExistingRequest(request)
+                                .withURL(redirectUri.toString())
+                                .build();
+                        return postToStreamingOutputAsync(redirectRequest, timeoutMs, currentRedirectCounter + 1, maxRedirectCount);
                     }
 
                     throw createExceptionFromResponse(request.getUrl().toString(), httpResponse, null, state.getErrorFromResponse());
@@ -224,8 +222,17 @@ public abstract class BaseClient implements Client, StreamingClient {
 
     private static boolean isSameOrigin(URI a, URI b) {
         return a.getScheme() != null && a.getScheme().equalsIgnoreCase(b.getScheme())
-                && a.getHost() != null && a.getHost().equalsIgnoreCase(b.getHost())
+                && hostsMatch(a.getHost(), b.getHost())
                 && effectivePort(a) == effectivePort(b);
+    }
+
+    private static boolean hostsMatch(String first, String second) {
+        if (first == null || second == null) {
+            return false;
+        }
+        int zoneStart = first.indexOf('%');
+        return zoneStart < 0 ? first.equalsIgnoreCase(second)
+                : first.regionMatches(true, 0, second, 0, zoneStart) && first.substring(zoneStart).equals(second.substring(zoneStart));
     }
 
     private static int effectivePort(URI uri) {

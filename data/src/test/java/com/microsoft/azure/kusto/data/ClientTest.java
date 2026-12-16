@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
@@ -54,13 +55,21 @@ class ClientTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"/redirected", "http://untrusted.example.com/redirected", "http://127.0.0.1:1/redirected"})
-    void testStreamingQueryRedirectOnlyFollowsSameOrigin(String location) throws Exception {
+    @CsvSource({
+            "302, /redirected, '{\"error\":{\"code\":\"redirect\"}}'",
+            "302, http://untrusted.example.com/redirected, '{\"error\":{\"code\":\"redirect\"}}'",
+            "302, http://127.0.0.1:1/redirected, '{\"error\":{\"code\":\"redirect\"}}'",
+            "302, /redirected, ''",
+            "302, http://untrusted.example.com/redirected, '{}'",
+            "307, /redirected, '{}'",
+            "307, http://untrusted.example.com/redirected, ''"
+    })
+    void testStreamingQueryRedirectOnlyFollowsSameOrigin(int status, String location, String redirectBody) throws Exception {
         AtomicInteger redirectedRequests = new AtomicInteger();
         HttpServer server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
         server.createContext("/", exchange -> {
             String path = exchange.getRequestURI().getPath();
-            byte[] body = "{\"error\":{\"code\":\"redirect\"}}".getBytes(StandardCharsets.UTF_8);
+            byte[] body = "{}".getBytes(StandardCharsets.UTF_8);
             int responseCode;
             if (path.equals("/redirected")) {
                 redirectedRequests.incrementAndGet();
@@ -69,11 +78,14 @@ class ClientTest {
             } else if (path.equals("/v1/rest/auth/metadata")) {
                 responseCode = 404;
             } else {
-                responseCode = 302;
+                responseCode = status;
                 exchange.getResponseHeaders().set("Location", location);
+                body = redirectBody.getBytes(StandardCharsets.UTF_8);
             }
-            exchange.sendResponseHeaders(responseCode, body.length);
-            exchange.getResponseBody().write(body);
+            exchange.sendResponseHeaders(responseCode, body.length == 0 ? -1 : body.length);
+            if (body.length > 0) {
+                exchange.getResponseBody().write(body);
+            }
             exchange.close();
         });
         server.start();
@@ -116,6 +128,16 @@ class ClientTest {
             Assertions.assertTrue(Assertions.assertThrows(DataServiceException.class, () -> BaseClient.resolveRedirectUri(https, location), location)
                     .isPermanent(), location);
         }
+    }
+
+    @Test
+    void testResolveRedirectUriMatchesIpv6ZoneCaseSensitively() throws IOException {
+        URL original = new URL("https://[2001:DB8::1%25Scope]/query");
+        String sameOrigin = "https://[2001:db8::1%25Scope]/other";
+        Assertions.assertEquals(sameOrigin, BaseClient.resolveRedirectUri(original, sameOrigin).toString());
+        DataServiceException e = Assertions.assertThrows(DataServiceException.class,
+                () -> BaseClient.resolveRedirectUri(original, "https://[2001:db8::1%25scope]/other"));
+        Assertions.assertTrue(e.isPermanent());
     }
 
     @Test
