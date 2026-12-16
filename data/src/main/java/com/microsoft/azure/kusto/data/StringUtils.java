@@ -24,7 +24,7 @@ public class StringUtils {
     }
 
     public static String normalizeEntityName(String name) {
-        if (isBlank(name) || isBracketQuotedIdentifier(name)) {
+        if (isEmpty(name) || isBracketQuotedIdentifier(name)) {
             return name;
         }
 

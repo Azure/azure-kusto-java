@@ -86,8 +86,10 @@ class ClientTest {
                 client.executeStreamingQuery("db", "table", properties).close();
                 Assertions.assertEquals(1, redirectedRequests.get());
             } else {
-                Exception e = Assertions.assertThrows(Exception.class, () -> client.executeStreamingQuery("db", "table", properties));
-                Assertions.assertTrue(hasCauseWithMessage(e, "different origin"));
+                DataServiceException e = Assertions.assertThrows(DataServiceException.class,
+                        () -> client.executeStreamingQuery("db", "table", properties));
+                Assertions.assertTrue(e.getMessage().contains("different origin"), e.getMessage());
+                Assertions.assertTrue(e.isPermanent());
                 Assertions.assertEquals(0, redirectedRequests.get());
             }
         } finally {
@@ -95,19 +97,12 @@ class ClientTest {
         }
     }
 
-    private static boolean hasCauseWithMessage(Throwable t, String message) {
-        for (; t != null; t = t.getCause()) {
-            if (t.getMessage() != null && t.getMessage().contains(message)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     @Test
     void testResolveRedirectUriOnlyAllowsSameOrigin() throws IOException {
         URL https = new URL("https://cluster.kusto.windows.net/v1/rest/query");
         Assertions.assertEquals("https://cluster.kusto.windows.net/other", BaseClient.resolveRedirectUri(https, "/other").toString());
+        Assertions.assertEquals("https://cluster.kusto.windows.net/v1/rest/query?route=one", BaseClient.resolveRedirectUri(https, "?route=one").toString());
+        Assertions.assertEquals("https://cluster.kusto.windows.net/v1/rest/other?a=b", BaseClient.resolveRedirectUri(https, "other?a=b").toString());
         Assertions.assertEquals("https://CLUSTER.kusto.windows.net:443/other",
                 BaseClient.resolveRedirectUri(https, "https://CLUSTER.kusto.windows.net:443/other").toString());
         for (String location : new String[] {

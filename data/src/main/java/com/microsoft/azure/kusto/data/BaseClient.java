@@ -91,8 +91,9 @@ public abstract class BaseClient implements Client, StreamingClient {
                 .onErrorMap(IOException.class, e -> new DataServiceException(request.getUrl().toString(),
                         "postToStreamingOutput failed to get or decompress response stream", e, false))
                 .onErrorMap(UncheckedIOException.class, e -> ExceptionUtils.createExceptionOnPost(e, request.getUrl(), "streaming async"))
-                .onErrorMap(Exception.class,
-                        e -> createExceptionFromResponse(request.getUrl().toString(), state.getHttpResponse(), e, state.getErrorFromResponse()))
+                .onErrorMap(e -> e instanceof Exception && !(e instanceof RedirectRejectedException),
+                        e -> createExceptionFromResponse(request.getUrl().toString(), state.getHttpResponse(), (Exception) e,
+                                state.getErrorFromResponse()))
                 .doFinally(ignored -> closeResourcesIfNeeded(state.isReturnInputStream(), state.getHttpResponse()));
     }
 
@@ -198,15 +199,24 @@ public abstract class BaseClient implements Client, StreamingClient {
         URI redirectUri;
         try {
             originalUri = originalUrl.toURI();
-            redirectUri = originalUri.resolve(location);
+            // URI.resolve follows RFC 2396 and drops the last path segment for query-only references; RFC 3986 §5.2.2 keeps it.
+            redirectUri = location.startsWith("?")
+                    ? new URI(originalUri.getScheme() + "://" + originalUri.getRawAuthority() + originalUri.getRawPath() + location)
+                    : originalUri.resolve(location);
         } catch (URISyntaxException | IllegalArgumentException e) {
-            throw new DataServiceException(originalUrl.toString(), "Invalid redirect location received from the service", e, true);
+            throw new RedirectRejectedException(originalUrl.toString(), "Invalid redirect location received from the service", e);
         }
 
         if (!isSameOrigin(originalUri, redirectUri)) {
-            throw new DataServiceException(originalUrl.toString(), "Refusing to follow redirect to a different origin", true);
+            throw new RedirectRejectedException(originalUrl.toString(), "Refusing to follow redirect to a different origin", null);
         }
         return redirectUri;
+    }
+
+    private static final class RedirectRejectedException extends DataServiceException {
+        RedirectRejectedException(String url, String message, Exception cause) {
+            super(url, message, cause, true);
+        }
     }
 
     private static boolean isSameOrigin(URI a, URI b) {
