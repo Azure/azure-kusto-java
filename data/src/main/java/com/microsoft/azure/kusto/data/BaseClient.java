@@ -4,6 +4,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.lang.invoke.MethodHandles;
+import java.net.URI;
+import java.net.URISyntaxException;
+import java.net.URL;
 import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
@@ -88,8 +91,9 @@ public abstract class BaseClient implements Client, StreamingClient {
                 .onErrorMap(IOException.class, e -> new DataServiceException(request.getUrl().toString(),
                         "postToStreamingOutput failed to get or decompress response stream", e, false))
                 .onErrorMap(UncheckedIOException.class, e -> ExceptionUtils.createExceptionOnPost(e, request.getUrl(), "streaming async"))
-                .onErrorMap(Exception.class,
-                        e -> createExceptionFromResponse(request.getUrl().toString(), state.getHttpResponse(), e, state.getErrorFromResponse()))
+                .onErrorMap(e -> e instanceof Exception && !(e instanceof RedirectRejectedException),
+                        e -> createExceptionFromResponse(request.getUrl().toString(), state.getHttpResponse(), (Exception) e,
+                                state.getErrorFromResponse()))
                 .doFinally(ignored -> closeResourcesIfNeeded(state.isReturnInputStream(), state.getHttpResponse()));
     }
 
@@ -98,7 +102,12 @@ public abstract class BaseClient implements Client, StreamingClient {
         return Utils.getResponseBody(httpResponse)
                 .flatMap(content -> {
                     state.setErrorFromResponse(content);
-                    if (content.isEmpty() || content.equals("{}")) {
+                    Optional<HttpHeader> redirectLocation = shouldPostToOriginalUrlDueToRedirect(
+                            httpResponse.getStatusCode(), currentRedirectCounter, maxRedirectCount)
+                                    ? Optional.ofNullable(httpResponse.getHeaders().get(HttpHeaderName.LOCATION))
+                                            .filter(location -> !location.getValue().equals(request.getUrl().toString()))
+                                    : Optional.empty();
+                    if (!redirectLocation.isPresent() && (content.isEmpty() || content.equals("{}"))) {
                         throw new DataServiceException(request.getUrl().toString(),
                                 "postToStreamingOutputAsync failed to get or decompress response body.",
                                 true);
@@ -108,19 +117,13 @@ public abstract class BaseClient implements Client, StreamingClient {
                     // handled
                     httpResponse.close();
 
-                    if (shouldPostToOriginalUrlDueToRedirect(httpResponse.getStatusCode(), currentRedirectCounter, maxRedirectCount)) {
-                        Optional<HttpHeader> redirectLocation = Optional.ofNullable(httpResponse.getHeaders().get(HttpHeaderName.LOCATION));
-
-                        return redirectLocation
-                                .filter(location -> !location.getValue().equals(request.getUrl().toString()))
-                                .map(location -> {
-                                    HttpRequest redirectRequest = HttpRequestBuilder
-                                            .fromExistingRequest(request)
-                                            .withURL(location.getValue())
-                                            .build();
-                                    return postToStreamingOutputAsync(redirectRequest, timeoutMs, currentRedirectCounter + 1, maxRedirectCount);
-                                })
-                                .orElseThrow(() -> createExceptionFromResponse(request.getUrl().toString(), httpResponse, null, state.getErrorFromResponse()));
+                    if (redirectLocation.isPresent()) {
+                        URI redirectUri = resolveRedirectUri(request.getUrl(), redirectLocation.get().getValue());
+                        HttpRequest redirectRequest = HttpRequestBuilder
+                                .fromExistingRequest(request)
+                                .withURL(redirectUri.toString())
+                                .build();
+                        return postToStreamingOutputAsync(redirectRequest, timeoutMs, currentRedirectCounter + 1, maxRedirectCount);
                     }
 
                     throw createExceptionFromResponse(request.getUrl().toString(), httpResponse, null, state.getErrorFromResponse());
@@ -182,6 +185,61 @@ public abstract class BaseClient implements Client, StreamingClient {
                 httpResponse.close();
             }
         }
+    }
+
+    /**
+     * Resolves the redirect location against the original request URL. Since the original request (including its
+     * Authorization header) is replayed to the redirect target, only same-origin redirects (identical scheme, host
+     * and port) are followed; any other redirect is rejected.
+     */
+    static URI resolveRedirectUri(URL originalUrl, String location) {
+        URI originalUri;
+        URI redirectUri;
+        try {
+            originalUri = originalUrl.toURI();
+            if (StringUtils.isBlank(location)) {
+                throw new RedirectRejectedException(originalUrl.toString(), "Empty redirect location received from the service", null);
+            }
+            // URI.resolve follows RFC 2396 and drops the last path segment for query-only references; RFC 3986 §5.2.2 keeps it.
+            redirectUri = location.startsWith("?")
+                    ? new URI(originalUri.getScheme() + "://" + originalUri.getRawAuthority() + originalUri.getRawPath() + location)
+                    : originalUri.resolve(location);
+        } catch (URISyntaxException | IllegalArgumentException e) {
+            throw new RedirectRejectedException(originalUrl.toString(), "Invalid redirect location received from the service", e);
+        }
+
+        if (!isSameOrigin(originalUri, redirectUri)) {
+            throw new RedirectRejectedException(originalUrl.toString(), "Refusing to follow redirect to a different origin", null);
+        }
+        return redirectUri;
+    }
+
+    private static final class RedirectRejectedException extends DataServiceException {
+        RedirectRejectedException(String url, String message, Exception cause) {
+            super(url, message, cause, true);
+        }
+    }
+
+    private static boolean isSameOrigin(URI a, URI b) {
+        return a.getScheme() != null && a.getScheme().equalsIgnoreCase(b.getScheme())
+                && hostsMatch(a.getHost(), b.getHost())
+                && effectivePort(a) == effectivePort(b);
+    }
+
+    private static boolean hostsMatch(String first, String second) {
+        if (first == null || second == null) {
+            return false;
+        }
+        int zoneStart = first.indexOf('%');
+        return zoneStart < 0 ? first.equalsIgnoreCase(second)
+                : first.regionMatches(true, 0, second, 0, zoneStart) && first.substring(zoneStart).equals(second.substring(zoneStart));
+    }
+
+    private static int effectivePort(URI uri) {
+        if (uri.getPort() != -1) {
+            return uri.getPort();
+        }
+        return "https".equalsIgnoreCase(uri.getScheme()) ? 443 : "http".equalsIgnoreCase(uri.getScheme()) ? 80 : -1;
     }
 
     private static boolean shouldPostToOriginalUrlDueToRedirect(int status, int redirectCount, int maxRedirectCount) {
