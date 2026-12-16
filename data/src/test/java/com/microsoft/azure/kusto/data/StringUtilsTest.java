@@ -693,7 +693,7 @@ class StringUtilsTest {
         assertEquals("['a\\tb\\u00A0c\\\\\\\"']", StringUtils.normalizeEntityName("['a\\tb\\u00A0c\\\\\\\"']"));
         assertEquals("['a\\nb\\rc']", StringUtils.normalizeEntityName("a\nb\rc"));
         assertNull(StringUtils.normalizeEntityName(null));
-        assertEquals("", StringUtils.normalizeEntityName(""));
+        assertEquals("['']", StringUtils.normalizeEntityName(""));
         assertEquals("['\\n']", StringUtils.normalizeEntityName("\n"));
         assertEquals("[' ']", StringUtils.normalizeEntityName(" "));
     }

@@ -199,6 +199,9 @@ public abstract class BaseClient implements Client, StreamingClient {
         URI redirectUri;
         try {
             originalUri = originalUrl.toURI();
+            if (StringUtils.isBlank(location)) {
+                throw new RedirectRejectedException(originalUrl.toString(), "Empty redirect location received from the service", null);
+            }
             // URI.resolve follows RFC 2396 and drops the last path segment for query-only references; RFC 3986 §5.2.2 keeps it.
             redirectUri = location.startsWith("?")
                     ? new URI(originalUri.getScheme() + "://" + originalUri.getRawAuthority() + originalUri.getRawPath() + location)

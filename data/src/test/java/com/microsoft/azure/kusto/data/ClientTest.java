@@ -110,8 +110,11 @@ class ClientTest {
                 "https://other.kusto.windows.net/other",
                 "https://cluster.kusto.windows.net:8443/other",
                 "//attacker.example.com/other",
-                "file:///etc/passwd"}) {
-            Assertions.assertThrows(DataServiceException.class, () -> BaseClient.resolveRedirectUri(https, location), location);
+                "file:///etc/passwd",
+                "",
+                " "}) {
+            Assertions.assertTrue(Assertions.assertThrows(DataServiceException.class, () -> BaseClient.resolveRedirectUri(https, location), location)
+                    .isPermanent(), location);
         }
     }
 
