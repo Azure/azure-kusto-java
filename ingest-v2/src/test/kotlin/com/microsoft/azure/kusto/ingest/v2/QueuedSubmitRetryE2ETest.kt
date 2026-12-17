@@ -8,6 +8,7 @@ import com.microsoft.azure.kusto.ingest.v2.common.ConfigurationCache
 import com.microsoft.azure.kusto.ingest.v2.common.DefaultConfigurationCache
 import com.microsoft.azure.kusto.ingest.v2.common.SimpleRetryPolicy
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
+import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestOutcomeUnknownException
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestServiceException
 import com.microsoft.azure.kusto.ingest.v2.common.models.ClientDetails
 import com.microsoft.azure.kusto.ingest.v2.common.models.IngestRequestPropertiesBuilder
@@ -366,7 +367,8 @@ class QueuedSubmitRetryE2ETest :
                 error.message.contains("outcome is unknown"),
                 error.message,
             )
-            assertFalse(error.isPermanent ?: true)
+            assertTrue(error is IngestOutcomeUnknownException, "$error")
+            assertEquals(true, error.isPermanent)
             // The service accepted the only request; no second one sent.
             assertEquals(1, h.engine.submitBodies.size)
             assertEquals(listOf(200), h.engine.serviceCalls.map { it.status })

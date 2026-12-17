@@ -3,6 +3,7 @@
 package com.microsoft.azure.kusto.ingest.v2.client
 
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
+import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestOutcomeUnknownException
 import com.microsoft.azure.kusto.ingest.v2.infrastructure.BodyProvider
 import com.microsoft.azure.kusto.ingest.v2.infrastructure.HttpResponse
 import com.microsoft.azure.kusto.ingest.v2.models.IngestResponse
@@ -136,6 +137,7 @@ class SubmitFailureMessageTest {
             }
 
         assertNoSas(ex)
+        assertTrue(ex is IngestOutcomeUnknownException, "$ex")
         assertEquals(200, ex.failureCode)
         assertEquals("200", statusRegex.find(ex.message)?.groupValues?.get(1))
         assertEquals(

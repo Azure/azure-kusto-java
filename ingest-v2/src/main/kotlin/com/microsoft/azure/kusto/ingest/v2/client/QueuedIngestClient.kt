@@ -8,11 +8,13 @@ import com.microsoft.azure.kusto.ingest.v2.QUEUED_SUBMIT_MAX_RETRY_AFTER_SECONDS
 import com.microsoft.azure.kusto.ingest.v2.QUEUED_SUBMIT_RETRY_INTERVAL_SECONDS
 import com.microsoft.azure.kusto.ingest.v2.QUEUED_SUBMIT_RETRY_JITTER_MS
 import com.microsoft.azure.kusto.ingest.v2.QUEUED_SUBMIT_RETRY_TOTAL_RETRIES
+import com.microsoft.azure.kusto.ingest.v2.TokenFailureMarker
 import com.microsoft.azure.kusto.ingest.v2.common.ConfigurationCache
 import com.microsoft.azure.kusto.ingest.v2.common.IngestRetryPolicy
 import com.microsoft.azure.kusto.ingest.v2.common.SimpleRetryPolicy
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestClientException
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
+import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestOutcomeUnknownException
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestServiceException
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestSizeLimitExceededException
 import com.microsoft.azure.kusto.ingest.v2.common.models.ExtendedIngestResponse
@@ -42,6 +44,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.future.future
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -405,17 +408,25 @@ internal constructor(
         table: String,
         ingestRequest: IngestRequest,
     ): SubmitAttempt {
+        val tokenFailure = TokenFailureMarker()
         val response: HttpResponse<IngestResponse> =
             try {
-                this.apiClient.api.postQueuedIngest(
-                    database = database,
-                    table = table,
-                    ingestRequest = ingestRequest,
-                )
+                withContext(tokenFailure) {
+                    apiClient.api.postQueuedIngest(
+                        database = database,
+                        table = table,
+                        ingestRequest = ingestRequest,
+                    )
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                return classifyTransportFailure(e, database, table)
+                return classifyTransportFailure(
+                    e,
+                    database,
+                    table,
+                    tokenError = tokenFailure.error,
+                )
             }
         return try {
             SubmitAttempt.Accepted(
@@ -444,21 +455,28 @@ internal constructor(
         e: Exception,
         database: String,
         table: String,
+        tokenError: Throwable?,
     ): SubmitAttempt.Failed {
+        // Token acquisition also runs inside the call, so the failed
+        // connection may be to the identity service rather than the DM.
         if (isConnectionNotEstablished(e)) {
             return SubmitAttempt.Failed(
                 error =
                 IngestException(
                     message =
-                    "Could not connect to ${this.apiClient.dmUrl} to submit queued ingestion to " +
-                        "$database.$table (${e.javaClass.simpleName}); the request was not sent.",
+                    "Queued ingestion to $database.$table was not submitted: a connection " +
+                        "could not be established (${e.javaClass.simpleName}: ${e.message}).",
                     cause = e,
                     isPermanent = false,
                 ),
                 safeToResubmit = true,
             )
         }
-        if (e is IOException) {
+        // A failed token fetch means the request was not sent, even if the
+        // token error wraps a timeout. Compare the error itself, as a nested
+        // call may have failed to get a token and recovered.
+        val tokenFailed = causeChain(e).any { it === tokenError }
+        if (!tokenFailed && causeChain(e).any { it is IOException }) {
             logger.error(
                 "Queued ingestion submission to {}.{} failed after the request may have reached the service: {}",
                 database,
@@ -467,14 +485,13 @@ internal constructor(
             )
             return SubmitAttempt.Failed(
                 error =
-                IngestException(
+                IngestOutcomeUnknownException(
                     message =
                     "Queued ingestion submission to $database.$table failed after the request " +
                         "may have reached the service (${e.javaClass.simpleName}); the ingestion " +
                         "outcome is unknown and resubmitting may ingest the data twice. " +
                         "OperationId $UNKNOWN_OPERATION_ID",
                     cause = e,
-                    isPermanent = false,
                 ),
                 safeToResubmit = false,
             )
@@ -619,11 +636,10 @@ internal constructor(
                         error = e,
                     )
                 logger.error(message)
-                throw IngestException(
+                throw IngestOutcomeUnknownException(
                     message = message,
                     cause = e,
                     failureCode = response.status,
-                    isPermanent = true,
                 )
             }
         } else {
@@ -739,8 +755,14 @@ internal constructor(
                     cause = cause,
                 )
             }
-            // Without the service's flag, only throttling and server errors
-            // are considered transient.
+            if (outcomeUnknown) {
+                throw IngestOutcomeUnknownException(
+                    message = errorMessage,
+                    cause = cause,
+                    failureCode = response.status,
+                )
+            }
+            // Without the service's flag, only throttling is transient.
             throw IngestException(
                 message = errorMessage,
                 cause = cause,
@@ -750,8 +772,7 @@ internal constructor(
                     ?: (
                         response.status !=
                             HttpStatusCode.TooManyRequests
-                                .value &&
-                            response.status < 500
+                                .value
                         ),
             )
         }
@@ -1061,20 +1082,23 @@ val DEFAULT_QUEUED_SUBMIT_RETRY_POLICY: IngestRetryPolicy =
         totalRetries = QUEUED_SUBMIT_RETRY_TOTAL_RETRIES,
     )
 
+/** The error and its causes, bounded in case of a cause cycle. */
+private fun causeChain(error: Throwable): Sequence<Throwable> =
+    generateSequence(error) { it.cause.takeIf { cause -> cause !== it } }
+        .take(10)
+
 /**
  * True when the failure happened while opening the connection, so the request
  * was never sent and resending it cannot create a duplicate.
  */
 internal fun isConnectionNotEstablished(error: Throwable): Boolean =
-    generateSequence(error) { it.cause.takeIf { cause -> cause !== it } }
-        .take(10)
-        .any {
-            it is ConnectException ||
-                it is UnknownHostException ||
-                it is UnresolvedAddressException ||
-                it is HttpConnectTimeoutException ||
-                it is ConnectTimeoutException
-        }
+    causeChain(error).any {
+        it is ConnectException ||
+            it is UnknownHostException ||
+            it is UnresolvedAddressException ||
+            it is HttpConnectTimeoutException ||
+            it is ConnectTimeoutException
+    }
 
 /**
  * Reads a `Retry-After` header given in seconds or as an HTTP date. Returns

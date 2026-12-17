@@ -19,14 +19,35 @@ import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.request.header
 import io.ktor.http.ContentType
 import io.ktor.serialization.kotlinx.json.json
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.modules.SerializersModule
 import org.slf4j.LoggerFactory
 import java.time.OffsetDateTime
 import java.util.UUID
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+
+/**
+ * Put in the coroutine context of an API call to record a failure to get a
+ * token, which happens before the request itself is sent.
+ */
+internal class TokenFailureMarker : AbstractCoroutineContextElement(Key) {
+    @Volatile var error: Throwable? = null
+
+    companion object Key : CoroutineContext.Key<TokenFailureMarker>
+}
+
+private suspend fun <T> markingTokenFailure(block: suspend () -> T): T =
+    try {
+        block()
+    } catch (e: Throwable) {
+        currentCoroutineContext()[TokenFailureMarker]?.error = e
+        throw e
+    }
 
 open class KustoBaseApiClient(
     open val dmUrl: String,
@@ -123,7 +144,7 @@ open class KustoBaseApiClient(
                     // Always null so refreshTokens is always called
                     null
                 }
-                refreshTokens { getBearerToken(trc) }
+                refreshTokens { markingTokenFailure { getBearerToken(trc) } }
             }
         }
 
@@ -136,7 +157,9 @@ open class KustoBaseApiClient(
                     onRequest { request, _ ->
                         try {
                             // Get S2S token
-                            val s2sToken = provider()
+                            val s2sToken = markingTokenFailure {
+                                provider()
+                            }
                             request.headers.append(
                                 HEADER_MS_S2S_ACTOR_AUTHORIZATION,
                                 s2sToken.toHeaderValue(),

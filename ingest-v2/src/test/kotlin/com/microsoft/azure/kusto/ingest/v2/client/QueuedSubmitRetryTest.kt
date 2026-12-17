@@ -2,12 +2,16 @@
 // Licensed under the MIT License.
 package com.microsoft.azure.kusto.ingest.v2.client
 
+import com.azure.core.credential.TokenCredential
+import com.azure.core.exception.ClientAuthenticationException
 import com.microsoft.azure.kusto.ingest.v2.KustoBaseApiClient
 import com.microsoft.azure.kusto.ingest.v2.apis.DefaultApi
 import com.microsoft.azure.kusto.ingest.v2.common.ConfigurationCache
 import com.microsoft.azure.kusto.ingest.v2.common.SimpleRetryPolicy
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
+import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestOutcomeUnknownException
 import com.microsoft.azure.kusto.ingest.v2.common.models.ClientDetails
+import com.microsoft.azure.kusto.ingest.v2.common.models.S2SToken
 import com.microsoft.azure.kusto.ingest.v2.common.serialization.OffsetDateTimeSerializer
 import com.microsoft.azure.kusto.ingest.v2.models.Format
 import com.microsoft.azure.kusto.ingest.v2.source.BlobSource
@@ -16,6 +20,7 @@ import io.ktor.client.engine.HttpClientEngineConfig
 import io.ktor.client.engine.callContext
 import io.ktor.client.network.sockets.ConnectTimeoutException
 import io.ktor.client.plugins.HttpRequestTimeoutException
+import io.ktor.client.plugins.HttpTimeoutCapability
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.request.HttpRequestData
 import io.ktor.client.request.HttpResponseData
@@ -38,7 +43,9 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import reactor.core.publisher.Mono
 import java.io.IOException
+import java.io.UncheckedIOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -58,6 +65,7 @@ class QueuedSubmitRetryTest {
             val status: HttpStatusCode,
             val body: String = "",
             val retryAfter: String? = null,
+            val wwwAuthenticate: String? = null,
         ) : Reply()
 
         class Fail(val error: Exception) : Reply()
@@ -83,6 +91,7 @@ class QueuedSubmitRetryTest {
         HttpClientEngineBase("scripted") {
         val requestBodies = mutableListOf<String>()
         override val config = HttpClientEngineConfig()
+        override val supportedCapabilities = setOf(HttpTimeoutCapability)
 
         @OptIn(InternalAPI::class)
         override suspend fun execute(data: HttpRequestData): HttpResponseData {
@@ -106,6 +115,12 @@ class QueuedSubmitRetryTest {
                                 reply.retryAfter?.let {
                                     append(HttpHeaders.RetryAfter, it)
                                 }
+                                reply.wwwAuthenticate?.let {
+                                    append(
+                                        HttpHeaders.WWWAuthenticate,
+                                        it,
+                                    )
+                                }
                             }
                             .build()
                     return HttpResponseData(
@@ -123,6 +138,8 @@ class QueuedSubmitRetryTest {
 
     private fun submit(
         vararg replies: Reply,
+        credential: TokenCredential? = null,
+        s2sToken: (suspend () -> S2SToken)? = null,
     ): Pair<ScriptedEngine, Result<String?>> {
         val engine = ScriptedEngine(replies.toList())
         val fakeApi =
@@ -150,11 +167,22 @@ class QueuedSubmitRetryTest {
             object :
                 KustoBaseApiClient(
                     dmUrl = "https://ingest-test.kusto.windows.net",
-                    tokenCredential = mockk(),
+                    tokenCredential = credential ?: mockk(),
                     skipSecurityChecks = true,
                     clientDetails = ClientDetails.createDefault(),
+                    s2sTokenProvider = s2sToken,
                 ) {
-                override val api = fakeApi
+                // With a credential, use the real client setup (auth plugins).
+                override val api =
+                    if (credential == null) {
+                        fakeApi
+                    } else {
+                        DefaultApi(
+                            baseUrl = dmUrl,
+                            httpClientEngine = engine,
+                            httpClientConfig = setupConfig,
+                        )
+                    }
             }
         val configuration = mockk<ConfigurationCache>()
         coEvery { configuration.getConfiguration() } throws
@@ -245,25 +273,132 @@ class QueuedSubmitRetryTest {
 
     @Test
     fun `failures that may have reached the service are not retried`() {
-        val cases =
+        val unknownOutcomes =
             listOf(
                 // Timed out after sending: the DM may have queued it.
                 Reply.Fail(SocketTimeoutException("Read timed out")),
+                // The same failure wrapped in a non-IO exception.
+                Reply.Fail(
+                    UncheckedIOException(
+                        SocketTimeoutException("Read timed out"),
+                    ),
+                ),
                 // Gateway error without the service's transient flag.
                 Reply.Http(HttpStatusCode.BadGateway, "bad gateway"),
-                // Asked to wait longer than the SDK is willing to.
+            )
+        for (case in unknownOutcomes) {
+            val (engine, result) = submit(case, accepted)
+
+            assertEquals(1, engine.requestBodies.size)
+            val error = result.exceptionOrNull()
+            assertTrue(error is IngestOutcomeUnknownException, "$error")
+            assertEquals(true, (error as IngestException).isPermanent)
+        }
+
+        // Asked to wait longer than the SDK is willing to: not accepted, so
+        // the caller may retry later.
+        val (engine, result) =
+            submit(
                 Reply.Http(
                     HttpStatusCode.TooManyRequests,
                     retryAfter = "3600",
                 ),
+                accepted,
             )
-        for (case in cases) {
-            val (engine, result) = submit(case, accepted)
+        assertEquals(1, engine.requestBodies.size)
+        val error = result.exceptionOrNull() as IngestException
+        assertFalse(error is IngestOutcomeUnknownException)
+        assertEquals(false, error.isPermanent)
+    }
 
-            assertEquals(1, engine.requestBodies.size)
-            val error = result.exceptionOrNull() as IngestException
-            assertFalse(error.isPermanent ?: true, error.message)
-        }
+    @Test
+    fun `token fetch timeout is not reported as an unknown outcome`() {
+        val tokenTimeout =
+            ClientAuthenticationException(
+                "token request timed out",
+                null,
+                SocketTimeoutException("Read timed out"),
+            )
+        val failingCredential = TokenCredential { Mono.error(tokenTimeout) }
+
+        // Bearer token: the DM answers 401, then the token refresh fails.
+        val (bearerEngine, bearer) =
+            submit(
+                Reply.Http(
+                    HttpStatusCode.Unauthorized,
+                    wwwAuthenticate = "Bearer",
+                ),
+                accepted,
+                credential = failingCredential,
+            )
+        assertEquals(1, bearerEngine.requestBodies.size)
+        val bearerError = bearer.exceptionOrNull()
+        assertTrue(bearerError is ClientAuthenticationException, "$bearerError")
+
+        // S2S token: fails before any request is sent.
+        val (s2sEngine, s2s) =
+            submit(
+                accepted,
+                credential = TokenCredential { Mono.empty() },
+                s2sToken = { throw tokenTimeout },
+            )
+        assertEquals(0, s2sEngine.requestBodies.size)
+        val s2sError = s2s.exceptionOrNull()
+        assertTrue(s2sError is ClientAuthenticationException, "$s2sError")
+
+        // A nested call that failed to get a token and recovered does not
+        // hide a lost response on the submit itself.
+        val nestedEngine =
+            ScriptedEngine(
+                listOf(
+                    Reply.Http(
+                        HttpStatusCode.Unauthorized,
+                        wwwAuthenticate = "Bearer",
+                    ),
+                ),
+            )
+        val nested =
+            object :
+                KustoBaseApiClient(
+                    dmUrl = "https://ingest-test.kusto.windows.net",
+                    tokenCredential = failingCredential,
+                    skipSecurityChecks = true,
+                    clientDetails = ClientDetails.createDefault(),
+                ) {
+                override val api =
+                    DefaultApi(
+                        baseUrl = dmUrl,
+                        httpClientEngine = nestedEngine,
+                        httpClientConfig = setupConfig,
+                    )
+            }
+        val (_, recovered) =
+            submit(
+                Reply.Fail(SocketTimeoutException("Read timed out")),
+                credential = TokenCredential { Mono.empty() },
+                s2sToken = {
+                    runCatching { nested.api.getIngestConfiguration() }
+                    S2SToken("Bearer", "cached")
+                },
+            )
+        assertEquals(1, nestedEngine.requestBodies.size)
+        val recoveredError = recovered.exceptionOrNull()
+        assertTrue(
+            recoveredError is IngestOutcomeUnknownException,
+            "$recoveredError",
+        )
+    }
+
+    @Test
+    fun `connection failure message does not blame the DM`() {
+        val refused = Reply.Fail(ConnectException("Connection refused"))
+        val (engine, result) = submit(refused, refused, refused)
+
+        assertEquals(3, engine.requestBodies.size)
+        val error = result.exceptionOrNull() as IngestException
+        assertEquals(false, error.isPermanent)
+        assertTrue(error.message.contains("Connection refused"), error.message)
+        assertFalse(error.message.contains("ingest-test"), error.message)
     }
 
     @Test

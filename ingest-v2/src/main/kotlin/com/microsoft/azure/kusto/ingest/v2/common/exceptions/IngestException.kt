@@ -37,6 +37,18 @@ open class IngestException(
     override fun toString(): String = message
 }
 
+/**
+ * The request may have reached the service, but the client could not tell
+ * whether the ingestion was accepted. Do not resubmit automatically: the data
+ * may already be queued and would be ingested twice. Check the target table
+ * before resubmitting. [isPermanent] is true so retry loops stop here.
+ */
+class IngestOutcomeUnknownException(
+    message: String? = null,
+    cause: Throwable? = null,
+    failureCode: Int? = null,
+) : IngestException(message, cause, failureCode, isPermanent = true)
+
 class IngestRequestException(
     errorCode: String? = null,
     errorReason: String? = null,
