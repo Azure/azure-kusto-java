@@ -14,6 +14,8 @@ import com.microsoft.azure.kusto.ingest.v2.source.BlobSource
 import io.ktor.client.engine.HttpClientEngineBase
 import io.ktor.client.engine.HttpClientEngineConfig
 import io.ktor.client.engine.callContext
+import io.ktor.client.network.sockets.ConnectTimeoutException
+import io.ktor.client.plugins.HttpRequestTimeoutException
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.request.HttpRequestData
 import io.ktor.client.request.HttpResponseData
@@ -36,8 +38,13 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.net.http.HttpConnectTimeoutException
+import java.net.http.HttpTimeoutException
+import java.nio.channels.UnresolvedAddressException
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
@@ -290,6 +297,20 @@ class QueuedSubmitRetryTest {
         val idMessage = withId.exceptionOrNull()!!.message!!
         assertTrue(idMessage.contains("ingest the data twice"), idMessage)
         assertTrue(idMessage.endsWith("OperationId op-9"), idMessage)
+
+        // A blank operation id is the same as none.
+        val (_, blankId) =
+            submit(
+                Reply.Http(
+                    HttpStatusCode.ServiceUnavailable,
+                    """{"ingestionOperationId":"  "}""",
+                ),
+            )
+        val blankMessage = blankId.exceptionOrNull()!!.message!!
+        assertTrue(
+            blankMessage.endsWith("OperationId $UNKNOWN_OPERATION_ID"),
+            blankMessage,
+        )
     }
 
     @Test
@@ -311,10 +332,52 @@ class QueuedSubmitRetryTest {
         assertEquals(true, permanent.isPermanent)
         assertTrue(permanent.message.contains("details"), permanent.message)
 
-        val (_, bareResult) = submit(Reply.Http(HttpStatusCode.NotFound))
+        val (bareEngine, bareResult) =
+            submit(Reply.Http(HttpStatusCode.NotFound), accepted)
         val bare = bareResult.exceptionOrNull() as IngestException
         assertTrue(bare.message.contains("not found"), bare.message)
         assertEquals(404, bare.failureCode)
+        assertEquals(true, bare.isPermanent)
+        assertEquals(1, bareEngine.requestBodies.size)
+    }
+
+    @Test
+    fun `only failures before the request was sent count as not connected`() {
+        val notConnected =
+            listOf(
+                ConnectException("refused"),
+                UnknownHostException("no such host"),
+                UnresolvedAddressException(),
+                HttpConnectTimeoutException("connect timed out"),
+                ConnectTimeoutException("connect timed out"),
+            )
+        for (e in notConnected) {
+            assertTrue(isConnectionNotEstablished(e), e.toString())
+            assertTrue(
+                isConnectionNotEstablished(
+                    RuntimeException(IOException("wrapped", e)),
+                ),
+                "wrapped $e",
+            )
+        }
+
+        // The request may already have reached the service.
+        val mayHaveBeenSent =
+            listOf(
+                SocketTimeoutException("Read timed out"),
+                HttpTimeoutException("request timed out"),
+                HttpRequestTimeoutException("https://dm", 60_000),
+                IOException("connection reset"),
+            )
+        for (e in mayHaveBeenSent) {
+            assertFalse(isConnectionNotEstablished(e), e.toString())
+            assertFalse(
+                isConnectionNotEstablished(
+                    RuntimeException(IOException("wrapped", e)),
+                ),
+                "wrapped $e",
+            )
+        }
     }
 
     @Test

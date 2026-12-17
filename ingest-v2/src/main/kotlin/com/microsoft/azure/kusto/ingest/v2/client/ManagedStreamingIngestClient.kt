@@ -61,7 +61,7 @@ import java.util.concurrent.CompletableFuture
 class ManagedStreamingIngestClient
 internal constructor(
     private val streamingIngestClient: StreamingIngestClient,
-    private val queuedIngestClient: QueuedIngestClient,
+    internal val queuedIngestClient: QueuedIngestClient,
     private val managedStreamingPolicy: ManagedStreamingPolicy,
 ) : IngestClient {
 

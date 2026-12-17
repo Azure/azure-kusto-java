@@ -267,10 +267,16 @@ class QueuedSubmitRetryE2ETest :
         return results.getLong("Count")
     }
 
-    /** Waits for exactly [expected] rows; fails at once on any extra row. */
+    /**
+     * Waits for exactly [expected] rows, then keeps watching for longer than
+     * the 10 s batching window so a duplicate landing in a later batch is
+     * caught. Fails at once on any extra row.
+     */
     private fun awaitExactRowCount(expected: Long) {
+        val watchWindow = Duration.ofSeconds(30)
+        var reachedAt: Instant? = null
         Awaitility.await()
-            .atMost(Duration.ofMinutes(3))
+            .atMost(Duration.ofMinutes(3).plus(watchWindow))
             .pollInterval(Duration.ofSeconds(5))
             .until {
                 val count =
@@ -288,7 +294,10 @@ class QueuedSubmitRetryE2ETest :
                         "Expected $expected rows but found $count: data was ingested more than once",
                     )
                 }
-                count == expected
+                if (count < expected) return@until false
+                val since =
+                    reachedAt ?: Instant.now().also { reachedAt = it }
+                Duration.between(since, Instant.now()) >= watchWindow
             }
     }
 

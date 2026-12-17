@@ -95,7 +95,7 @@ internal constructor(
     private val cachedConfiguration: ConfigurationCache,
     private val uploader: IUploader,
     private val shouldDisposeUploader: Boolean = false,
-    private val submitRetryPolicy: IngestRetryPolicy =
+    internal val submitRetryPolicy: IngestRetryPolicy =
         DEFAULT_QUEUED_SUBMIT_RETRY_POLICY,
 ) : MultiIngestClient {
     private val logger = LoggerFactory.getLogger(QueuedIngestClient::class.java)
@@ -653,7 +653,7 @@ internal constructor(
                     cause = ConnectException(message),
                     failureCode = response.status,
                     failureSubCode = "",
-                    isPermanent = false,
+                    isPermanent = true,
                 )
             }
             // Decoding can fail with a message that quotes the raw body, so
@@ -675,8 +675,9 @@ internal constructor(
                     UNKNOWN_OPERATION_ID
                 } else if (nonSuccessResponseBody is IngestResponse) {
                     if (
-                        (nonSuccessResponseBody as IngestResponse)
-                            .ingestionOperationId != null
+                        !(nonSuccessResponseBody as IngestResponse)
+                            .ingestionOperationId
+                            .isNullOrBlank()
                     ) {
                         logger.info(
                             "Ingestion Operation ID: ${(nonSuccessResponseBody as IngestResponse).ingestionOperationId}",
