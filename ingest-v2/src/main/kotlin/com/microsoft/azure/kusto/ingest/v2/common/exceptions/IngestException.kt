@@ -32,7 +32,7 @@ open class IngestException(
 
     /** The original cause, for internal classification only. Never log it. */
     internal val rawCause: Throwable?
-        get() = originalCause ?: cause
+        @JvmSynthetic get() = originalCause ?: cause
 
     override fun toString(): String = message
 }

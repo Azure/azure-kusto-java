@@ -30,15 +30,15 @@ suspend fun <T> IngestRetryPolicy.runWithRetry(
     while (true) {
         try {
             return action(attempt)
-        } catch (ex: CancellationException) {
+        } catch (ex: Exception) {
+            // Causes are checked too, as wrappers such as future.get() hide
+            // the original error.
+            val chain = causeChain(ex)
             // Cancelled or timed out (e.g. withTimeout in the action): the
             // request may already have been accepted, so never resend.
-            throw ex
-        } catch (ex: Exception) {
+            if (chain.any { it is CancellationException }) throw ex
             // Resending after an unknown outcome could ingest the data twice.
-            // Causes are checked too, as future.get() wraps the error.
-            val isPermanent =
-                causeChain(ex).any { it is IngestOutcomeUnknownException }
+            val isPermanent = chain.any { it is IngestOutcomeUnknownException }
             onError?.invoke(attempt, ex, isPermanent)
             val requested =
                 shouldRetry?.invoke(attempt, ex, isPermanent)

@@ -2,8 +2,10 @@
 // Licensed under the MIT License.
 package com.microsoft.azure.kusto.ingest.v2.common
 
+import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestOutcomeUnknownException
 import com.microsoft.azure.kusto.ingest.v2.common.utils.causeChain
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -27,6 +29,18 @@ class RetryPolicyTest {
             (1..12).fold<Int, Exception>(unknown) { cause, _ ->
                 RuntimeException(cause)
             }
+        // Wrapping in IngestException swaps a cause that carries a SAS for a
+        // redacted copy of another type.
+        val withSas =
+            IngestOutcomeUnknownException("lost response").apply {
+                addSuppressed(
+                    RuntimeException(
+                        "close failed https://a.blob.core.windows.net/c/b?sig=secret",
+                    ),
+                )
+            }
+        val redactedWrap = IngestException("submit failed", withSas)
+        assertFalse(redactedWrap.cause is IngestOutcomeUnknownException)
         // A callback asking to retry must not cause a resend either.
         val callbacks =
             listOf<((UInt, Exception, Boolean) -> RetryDecision)?>(
@@ -34,7 +48,15 @@ class RetryPolicyTest {
                 { _, _, _ -> RetryDecision.Continue },
                 { _, _, _ -> RetryDecision.ContinueWithoutDelay },
             )
-        for (error in listOf(unknown, ExecutionException(unknown), deep)) {
+        for (
+        error in
+        listOf(
+            unknown,
+            ExecutionException(unknown),
+            deep,
+            redactedWrap,
+        )
+        ) {
             for (callback in callbacks) {
                 var calls = 0
                 assertThrows<Exception> {
@@ -72,6 +94,35 @@ class RetryPolicyTest {
             }
         }
         assertEquals(1, calls)
+    }
+
+    @Test
+    fun `runWithRetry does not resend after a wrapped cancellation`() {
+        val cancelled = CancellationException("timed out")
+        for (
+        error in
+        listOf(
+            ExecutionException(cancelled),
+            IngestException("submit failed", cancelled),
+        )
+        ) {
+            var calls = 0
+            assertThrows<Exception> {
+                runBlocking {
+                    SimpleRetryPolicy(Duration.ZERO, 3)
+                        .runWithRetry<Unit>(
+                            { _ ->
+                                calls++
+                                throw error
+                            },
+                            shouldRetry = { _, _, _ ->
+                                RetryDecision.Continue
+                            },
+                        )
+                }
+            }
+            assertEquals(1, calls, "$error")
+        }
     }
 
     @Test
