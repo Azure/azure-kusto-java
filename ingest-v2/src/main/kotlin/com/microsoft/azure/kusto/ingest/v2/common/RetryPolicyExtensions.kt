@@ -54,6 +54,8 @@ suspend fun <T> IngestRetryPolicy.runWithRetry(
                     if (!isPermanent || callbackError.isCancellation()) {
                         throw callbackError
                     }
+                    // Kotlin's addSuppressed skips ex itself (a callback that
+                    // rethrows it), unlike Throwable.addSuppressed.
                     ex.addSuppressed(
                         SasRedactor.redactThrowable(callbackError),
                     )

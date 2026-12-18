@@ -20,6 +20,7 @@ import java.util.concurrent.ExecutionException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /** Unit tests for retry policy implementations. */
@@ -125,6 +126,35 @@ class RetryPolicyTest {
                 }
                 assertEquals(1, calls, "$error, callback $callback")
             }
+        }
+    }
+
+    @Test
+    fun `a callback that rethrows the unknown outcome keeps it`() {
+        val rethrow: (UInt, Exception, Boolean) -> Nothing = { _, e, _ ->
+            throw e
+        }
+        val lost = IngestOutcomeUnknownException("lost response")
+        for (callback in listOf("onError", "shouldRetry")) {
+            val error =
+                assertThrows<Exception> {
+                    runBlocking {
+                        SimpleRetryPolicy(Duration.ZERO, 3)
+                            .runWithRetry<Unit>(
+                                { _ -> throw lost },
+                                onError =
+                                rethrow.takeIf {
+                                    callback == "onError"
+                                },
+                                shouldRetry =
+                                rethrow.takeIf {
+                                    callback ==
+                                        "shouldRetry"
+                                },
+                            )
+                    }
+                }
+            assertSame(lost, error, callback)
         }
     }
 

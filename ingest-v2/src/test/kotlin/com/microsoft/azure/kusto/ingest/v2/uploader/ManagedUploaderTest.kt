@@ -6,6 +6,7 @@ import com.microsoft.azure.kusto.ingest.v2.STREAM_PIPE_BUFFER_SIZE_BYTES
 import com.microsoft.azure.kusto.ingest.v2.common.CachedConfigurationData
 import com.microsoft.azure.kusto.ingest.v2.common.ConfigurationCache
 import com.microsoft.azure.kusto.ingest.v2.common.CustomRetryPolicy
+import com.microsoft.azure.kusto.ingest.v2.common.IngestRetryPolicy
 import com.microsoft.azure.kusto.ingest.v2.common.SimpleRetryPolicy
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
 import com.microsoft.azure.kusto.ingest.v2.common.serialization.OffsetDateTimeSerializer
@@ -33,12 +34,14 @@ import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.CsvSource
 import java.io.ByteArrayInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Paths
 import java.time.Duration
 import java.time.OffsetDateTime
+import java.util.concurrent.CountDownLatch
 import kotlin.random.Random
 
 class ManagedUploaderTest {
@@ -348,17 +351,21 @@ class ManagedUploaderTest {
     private fun uploader(
         containers: List<ContainerInfo>,
         singleInterval: Boolean = false,
+        policy: IngestRetryPolicy? = null,
     ) =
         ManagedUploaderBuilder.create()
             .withConfigurationCache(
                 buildCache(containers, null, "Storage"),
             )
             .withRetryPolicy(
-                if (singleInterval) {
-                    CustomRetryPolicy(arrayOf(Duration.ZERO))
-                } else {
-                    SimpleRetryPolicy(Duration.ZERO, 3)
-                },
+                policy
+                    ?: if (singleInterval) {
+                        CustomRetryPolicy(
+                            arrayOf(Duration.ZERO),
+                        )
+                    } else {
+                        SimpleRetryPolicy(Duration.ZERO, 3)
+                    },
             )
             .build()
 
@@ -435,6 +442,57 @@ class ManagedUploaderTest {
         val uploader = uploader(listOf(ContainerInfo(path = "not a url?sv=x")))
         assertThrows<IngestException> {
             runBlocking { uploader.uploadAsync(largeCsvSource()) }
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    fun upload_errorStopsCompressionWaitingOnAFullPipe() {
+        val failing =
+            object : IngestRetryPolicy {
+                override fun moveNext(retryNumber: UInt) =
+                    throw AssertionError("policy failed")
+            }
+        val uploader =
+            uploader(
+                listOf(ContainerInfo(path = "not a url?sv=x")),
+                policy = failing,
+            )
+        assertThrows<AssertionError> {
+            runBlocking { uploader.uploadAsync(largeCsvSource()) }
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    fun upload_failureStopsCompressionWaitingOnTheSource() {
+        // Gives a few bytes, then blocks until it is closed.
+        val closed = CountDownLatch(1)
+        val stalled =
+            object : InputStream() {
+                private var sent = false
+
+                override fun available() = if (sent) 0 else 4
+
+                override fun read(): Int = throw IOException("unused")
+
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (!sent) {
+                        sent = true
+                        "a,b\n".toByteArray().copyInto(b, off)
+                        return 4
+                    }
+                    closed.await()
+                    throw IOException("Stream closed")
+                }
+
+                override fun close() = closed.countDown()
+            }
+        val uploader = uploader(listOf(ContainerInfo(path = "not a url?sv=x")))
+        assertThrows<IngestException> {
+            runBlocking {
+                uploader.uploadAsync(StreamSource(stalled, Format.csv))
+            }
         }
     }
 

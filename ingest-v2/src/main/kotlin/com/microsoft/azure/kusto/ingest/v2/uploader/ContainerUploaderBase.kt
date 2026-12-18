@@ -176,11 +176,15 @@ abstract class ContainerUploaderBase(
                             name,
                         )
                     }
-            } catch (e: Exception) {
-                // Stop compression; closing the pipe ends a blocked write to it.
+            } catch (e: Throwable) {
+                // Stop compression, which cancel() alone cannot do while it is
+                // blocked: closing the pipe ends a write to a full pipe, and
+                // closing the source ends a read on streams that support it
+                // (compression closes the source when it ends anyway).
                 preparedStream.compressionJob?.let { job ->
                     job.cancel()
                     runCatching { preparedStream.stream.close() }
+                    runCatching { originalStream.close() }
                 }
                 throw e
             }
