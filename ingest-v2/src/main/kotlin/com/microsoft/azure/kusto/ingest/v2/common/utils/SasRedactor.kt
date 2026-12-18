@@ -92,6 +92,10 @@ internal object SasRedactor {
                 RedactedThrowable(
                     original.javaClass.name,
                     original.message?.let { redact(it) },
+                    // Also kept when an earlier redacted copy is redacted again.
+                    wasOutcomeUnknown =
+                    original.isOutcomeUnknown(),
+                    wasCancellation = original.isCancellation(),
                 )
                     .apply { stackTrace = original.stackTrace }
         }
@@ -115,11 +119,24 @@ internal object SasRedactor {
                 signatureRegex.containsMatchIn(it)
             } == true
 
-    private class RedactedThrowable(
+    /**
+     * Stands in for an exception that carried a SAS. The flags keep what retry
+     * logic needs to know about the original, also after Java serialization
+     * drops the original.
+     */
+    internal class RedactedThrowable(
         private val originalClassName: String,
         message: String?,
+        val wasOutcomeUnknown: Boolean,
+        val wasCancellation: Boolean,
     ) : RuntimeException(message) {
         override fun toString(): String =
             message?.let { "$originalClassName: $it" } ?: originalClassName
+
+        private companion object {
+            // The value of the released 0.0.2-beta class, so exceptions it
+            // serialized can still be read (the new flags then read false).
+            private const val serialVersionUID = 8414754254129068499L
+        }
     }
 }

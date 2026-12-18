@@ -2,9 +2,10 @@
 // Licensed under the MIT License.
 package com.microsoft.azure.kusto.ingest.v2.common
 
-import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestOutcomeUnknownException
 import com.microsoft.azure.kusto.ingest.v2.common.utils.SasRedactor
 import com.microsoft.azure.kusto.ingest.v2.common.utils.causeChain
+import com.microsoft.azure.kusto.ingest.v2.common.utils.isCancellation
+import com.microsoft.azure.kusto.ingest.v2.common.utils.isOutcomeUnknown
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 
@@ -36,9 +37,13 @@ suspend fun <T> IngestRetryPolicy.runWithRetry(
             val chain = causeChain(ex)
             // Cancelled or timed out (e.g. withTimeout in the action): the
             // request may already have been accepted, so never resend.
-            if (chain.any { it is CancellationException }) throw ex
-            // Resending after an unknown outcome could ingest the data twice.
-            val isPermanent = chain.any { it is IngestOutcomeUnknownException }
+            if (chain.any { it.isCancellation() }) throw ex
+            // Resending after an unknown outcome could ingest the data twice,
+            // also when that error was attached as a suppressed exception.
+            val isPermanent =
+                causeChain(ex, withSuppressed = true).any {
+                    it.isOutcomeUnknown()
+                }
             onError?.invoke(attempt, ex, isPermanent)
             val requested =
                 shouldRetry?.invoke(attempt, ex, isPermanent)

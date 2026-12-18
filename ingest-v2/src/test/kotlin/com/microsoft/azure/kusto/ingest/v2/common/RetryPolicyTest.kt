@@ -11,6 +11,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.assertThrows
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.ObjectInputStream
+import java.io.ObjectOutputStream
 import java.time.Duration
 import java.util.concurrent.ExecutionException
 import kotlin.test.Test
@@ -41,6 +45,37 @@ class RetryPolicyTest {
             }
         val redactedWrap = IngestException("submit failed", withSas)
         assertFalse(redactedWrap.cause is IngestOutcomeUnknownException)
+        // Java serialization drops the original cause kept in memory.
+        val restored = roundTrip(redactedWrap)
+        assertTrue(
+            causeChain(restored).none {
+                it is IngestOutcomeUnknownException
+            },
+        )
+        // Redacting an already redacted copy again keeps its flags.
+        val copy = redactedWrap.cause!!
+        copy.addSuppressed(
+            RuntimeException(
+                "https://a.blob.core.windows.net/c/d?sig=again",
+            ),
+        )
+        val reRedacted = roundTrip(IngestException("retry failed", copy))
+        // The unknown outcome may also be attached as a suppressed exception.
+        val suppressed =
+            RuntimeException("primary").apply {
+                addSuppressed(
+                    IngestOutcomeUnknownException("lost response"),
+                )
+            }
+        val suppressedRestored =
+            roundTrip(
+                IngestException(
+                    "submit failed",
+                    RuntimeException("primary").apply {
+                        addSuppressed(withSas)
+                    },
+                ),
+            )
         // A callback asking to retry must not cause a resend either.
         val callbacks =
             listOf<((UInt, Exception, Boolean) -> RetryDecision)?>(
@@ -55,6 +90,10 @@ class RetryPolicyTest {
             ExecutionException(unknown),
             deep,
             redactedWrap,
+            restored,
+            reRedacted,
+            suppressed,
+            suppressedRestored,
         )
         ) {
             for (callback in callbacks) {
@@ -99,11 +138,23 @@ class RetryPolicyTest {
     @Test
     fun `runWithRetry does not resend after a wrapped cancellation`() {
         val cancelled = CancellationException("timed out")
+        val withSas =
+            CancellationException("timed out").apply {
+                addSuppressed(
+                    RuntimeException(
+                        "close failed https://a.blob.core.windows.net/c/b?sig=secret",
+                    ),
+                )
+            }
+        val restored = roundTrip(IngestException("submit failed", withSas))
+        assertTrue(causeChain(restored).none { it is CancellationException })
         for (
         error in
         listOf(
             ExecutionException(cancelled),
             IngestException("submit failed", cancelled),
+            IngestException("submit failed", withSas),
+            restored,
         )
         ) {
             var calls = 0
@@ -132,6 +183,13 @@ class RetryPolicyTest {
         first.initCause(second)
 
         assertEquals(listOf(first, second), causeChain(first).toList())
+
+        first.addSuppressed(second)
+        second.addSuppressed(first)
+        assertEquals(
+            listOf(first, second),
+            causeChain(first, withSuppressed = true).toList(),
+        )
     }
 
     @Test
@@ -210,5 +268,16 @@ class RetryPolicyTest {
         val retry2 = Retry(false, Duration.ZERO)
         assertFalse(retry2.shouldRetry)
         assertEquals(Duration.ZERO, retry2.interval)
+    }
+
+    private fun roundTrip(error: IngestException): IngestException {
+        val bytes =
+            ByteArrayOutputStream().use { buffer ->
+                ObjectOutputStream(buffer).use { it.writeObject(error) }
+                buffer.toByteArray()
+            }
+        return ObjectInputStream(ByteArrayInputStream(bytes)).use {
+            it.readObject() as IngestException
+        }
     }
 }
