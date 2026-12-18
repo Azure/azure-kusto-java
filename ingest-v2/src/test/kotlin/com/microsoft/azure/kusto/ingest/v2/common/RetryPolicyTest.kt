@@ -2,7 +2,11 @@
 // Licensed under the MIT License.
 package com.microsoft.azure.kusto.ingest.v2.common
 
+import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestOutcomeUnknownException
+import kotlinx.coroutines.runBlocking
+import org.junit.jupiter.api.assertThrows
 import java.time.Duration
+import java.util.concurrent.ExecutionException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -10,6 +14,25 @@ import kotlin.test.assertTrue
 
 /** Unit tests for retry policy implementations. */
 class RetryPolicyTest {
+
+    @Test
+    fun `runWithRetry does not resend after an unknown outcome`() {
+        val unknown = IngestOutcomeUnknownException("lost response")
+        // future.get() wraps the error in an ExecutionException.
+        for (error in listOf(unknown, ExecutionException(unknown))) {
+            var calls = 0
+            assertThrows<Exception> {
+                runBlocking {
+                    SimpleRetryPolicy(Duration.ZERO, 3)
+                        .runWithRetry<Unit>({
+                            calls++
+                            throw error
+                        })
+                }
+            }
+            assertEquals(1, calls, "$error")
+        }
+    }
 
     @Test
     fun `NoRetryPolicy should never retry`() {

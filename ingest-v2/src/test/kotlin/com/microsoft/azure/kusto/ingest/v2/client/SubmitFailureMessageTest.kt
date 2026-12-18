@@ -24,6 +24,36 @@ import java.io.StringWriter
 
 class SubmitFailureMessageTest {
 
+    @Test
+    fun `long bodies are cut after removing SAS`() {
+        // The signature straddles the cut, so cutting first would leave
+        // part of it behind.
+        val url = "https://acc.blob.core.windows.net/c/b.csv?sv=1&sig=topsecret"
+        // Puts "sig=tops" before the cut and "ecret" after it.
+        val prefix = SUBMIT_FAILURE_BODY_MAX_CHARS - url.indexOf("ecret")
+        val body = "x".repeat(prefix) + url + " " + "y".repeat(10_000)
+        val message =
+            buildSubmitFailureMessage(
+                database = "db",
+                table = "tbl",
+                status = 502,
+                responseBody = body,
+                operationId = "op-7",
+                note = "The service may have accepted the request.",
+            )
+
+        assertFalse(message.contains("topsecret"), message)
+        assertFalse(message.contains("sig=tops"), message)
+        assertTrue(message.length < SUBMIT_FAILURE_BODY_MAX_CHARS + 300)
+        assertTrue(message.contains("more characters)"), message)
+        assertEquals("502", statusRegex.find(message)?.groupValues?.get(1))
+        assertTrue(message.contains("The service may have accepted"))
+        assertEquals(
+            "op-7",
+            operationIdRegex.find(message)?.groupValues?.get(1),
+        )
+    }
+
     private val statusRegex = Regex("""Status: (\d{3})""")
     private val operationIdRegex = Regex("""OperationId (\S+)\s*$""")
 

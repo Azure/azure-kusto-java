@@ -385,12 +385,12 @@ internal constructor(
                 )
                 throw failure.error
             }
-            var waitMs =
-                maxOf(decision.interval, retryAfter ?: Duration.ZERO)
-                    .toMillis()
-            if (waitMs > 0) {
-                waitMs += Random.nextLong(QUEUED_SUBMIT_RETRY_JITTER_MS)
-            }
+            val waitMs =
+                queuedSubmitWaitMs(
+                    submitRetryPolicy,
+                    decision.interval,
+                    retryAfter,
+                )
             logger.warn(
                 "Queued ingestion submission to {}.{} failed on attempt {}: {}. Retrying in {} ms",
                 database,
@@ -1072,6 +1072,9 @@ internal constructor(
  */
 internal const val UNKNOWN_OPERATION_ID = "unknown"
 
+/** Longest response body quoted in a submit failure message. */
+internal const val SUBMIT_FAILURE_BODY_MAX_CHARS = 4096
+
 /** Default retry policy for submitting a queued ingestion to the DM. */
 val DEFAULT_QUEUED_SUBMIT_RETRY_POLICY: IngestRetryPolicy =
     SimpleRetryPolicy(
@@ -1167,6 +1170,29 @@ internal fun buildSubmitFailureMessage(
     note: String? = null,
 ): String =
     "Failed to submit Queued ingestion to $database.$table. " +
-        "Status: $status, Body: ${SasRedactor.redact(responseBody)}. " +
+        "Status: $status, Body: ${bodyPreview(responseBody)}. " +
         (note?.let { "$it " } ?: "") +
         "OperationId ${operationId?.takeIf { it.isNotBlank() } ?: "N/A"}"
+
+/** Redacts first, so cutting the text cannot leave part of a SAS behind. */
+private fun bodyPreview(body: Any?): String {
+    val text = SasRedactor.redact(body)
+    if (text.length <= SUBMIT_FAILURE_BODY_MAX_CHARS) return text
+    return text.take(SUBMIT_FAILURE_BODY_MAX_CHARS) +
+        "... (${text.length - SUBMIT_FAILURE_BODY_MAX_CHARS} more characters)"
+}
+
+internal fun queuedSubmitWaitMs(
+    policy: IngestRetryPolicy,
+    interval: Duration,
+    retryAfter: Duration?,
+): Long {
+    val waitMs = maxOf(interval, retryAfter ?: Duration.ZERO).toMillis()
+    // Jitter is part of the default policy only, so a caller's intervals are
+    // used as given.
+    return if (waitMs > 0 && policy === DEFAULT_QUEUED_SUBMIT_RETRY_POLICY) {
+        waitMs + Random.nextLong(QUEUED_SUBMIT_RETRY_JITTER_MS)
+    } else {
+        waitMs
+    }
+}

@@ -7,6 +7,7 @@ import com.azure.core.exception.ClientAuthenticationException
 import com.microsoft.azure.kusto.ingest.v2.KustoBaseApiClient
 import com.microsoft.azure.kusto.ingest.v2.apis.DefaultApi
 import com.microsoft.azure.kusto.ingest.v2.common.ConfigurationCache
+import com.microsoft.azure.kusto.ingest.v2.common.IngestRetryPolicy
 import com.microsoft.azure.kusto.ingest.v2.common.SimpleRetryPolicy
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestOutcomeUnknownException
@@ -90,11 +91,13 @@ class QueuedSubmitRetryTest {
     private class ScriptedEngine(private val replies: List<Reply>) :
         HttpClientEngineBase("scripted") {
         val requestBodies = mutableListOf<String>()
+        val requestTimesNanos = mutableListOf<Long>()
         override val config = HttpClientEngineConfig()
         override val supportedCapabilities = setOf(HttpTimeoutCapability)
 
         @OptIn(InternalAPI::class)
         override suspend fun execute(data: HttpRequestData): HttpResponseData {
+            requestTimesNanos += System.nanoTime()
             requestBodies +=
                 when (val body = data.body) {
                     is TextContent -> body.text
@@ -136,9 +139,15 @@ class QueuedSubmitRetryTest {
         }
     }
 
+    private fun ScriptedEngine.timeFromFirstToLastRequest(): Duration =
+        Duration.ofNanos(
+            requestTimesNanos.last() - requestTimesNanos.first(),
+        )
+
     private fun submit(
         vararg replies: Reply,
         credential: TokenCredential? = null,
+        policy: IngestRetryPolicy = SimpleRetryPolicy(Duration.ZERO, 2),
         s2sToken: (suspend () -> S2SToken)? = null,
     ): Pair<ScriptedEngine, Result<String?>> {
         val engine = ScriptedEngine(replies.toList())
@@ -192,7 +201,7 @@ class QueuedSubmitRetryTest {
                 apiClient = apiClient,
                 cachedConfiguration = configuration,
                 uploader = mockk(relaxed = true),
-                submitRetryPolicy = SimpleRetryPolicy(Duration.ZERO, 2),
+                submitRetryPolicy = policy,
             )
         val result = runCatching {
             runBlocking {
@@ -513,6 +522,57 @@ class QueuedSubmitRetryTest {
                 "wrapped $e",
             )
         }
+    }
+
+    @Test
+    fun `retry waits for Retry-After when longer than the policy interval`() {
+        val (engine, result) =
+            submit(
+                Reply.Http(
+                    HttpStatusCode.TooManyRequests,
+                    retryAfter = "1",
+                ),
+                accepted,
+            )
+        val elapsed = engine.timeFromFirstToLastRequest()
+
+        assertEquals("op-1", result.getOrThrow())
+        assertEquals(2, engine.requestBodies.size)
+        assertTrue(elapsed >= Duration.ofSeconds(1), "waited $elapsed")
+    }
+
+    @Test
+    fun `jitter is added only for the default retry policy`() {
+        val custom = SimpleRetryPolicy(Duration.ofMillis(1), 4)
+        val tenSeconds = Duration.ofSeconds(10)
+        val defaultWaits =
+            List(50) {
+                queuedSubmitWaitMs(
+                    DEFAULT_QUEUED_SUBMIT_RETRY_POLICY,
+                    tenSeconds,
+                    null,
+                )
+            }
+
+        repeat(50) {
+            assertEquals(
+                1,
+                queuedSubmitWaitMs(custom, custom.intervalDuration, null),
+            )
+        }
+        assertEquals(
+            2000,
+            queuedSubmitWaitMs(
+                custom,
+                custom.intervalDuration,
+                Duration.ofSeconds(2),
+            ),
+        )
+        assertTrue(
+            defaultWaits.all { it in 10_000 until 11_000 },
+            "$defaultWaits",
+        )
+        assertTrue(defaultWaits.any { it > 10_000 }, "$defaultWaits")
     }
 
     @Test
