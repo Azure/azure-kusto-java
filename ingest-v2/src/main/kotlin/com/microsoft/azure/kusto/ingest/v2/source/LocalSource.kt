@@ -48,27 +48,34 @@ abstract class LocalSource(
      * `data().reset()`. Closes the original stream unless [leaveOpen].
      */
     internal fun readIntoMemory() {
-        val original = data()
+        val stream = data()
         val bytes =
             if (leaveOpen) {
-                original.readBytes()
+                stream.readBytes()
             } else {
-                original.use { it.readBytes() }
+                stream.use { it.readBytes() }
             }
-        mStream = ByteArrayInputStream(bytes).also { memory = it }
+        original = stream
+        memory = bytes
+        mStream = ByteArrayInputStream(bytes)
     }
 
-    private var memory: InputStream? = null
+    private var memory: ByteArray? = null
+    private var original: InputStream? = null
+
+    /** The data kept by [readIntoMemory], or null if it was not read. */
+    internal fun memoryBytes(): ByteArray? = memory
 
     /**
-     * Drops the data kept by [readIntoMemory]; the source then reads as empty.
+     * Drops the data kept by [readIntoMemory] and puts back the original
+     * stream, which has been read to its end (and closed unless [leaveOpen]).
      * Does nothing if the data was not read into memory.
      */
     internal fun releaseMemory() {
-        if (memory != null && mStream === memory) {
-            mStream = ByteArrayInputStream(ByteArray(0))
-        }
+        if (memory == null) return
+        mStream = original
         memory = null
+        original = null
     }
 
     /** Generates a unique blob name for upload. */

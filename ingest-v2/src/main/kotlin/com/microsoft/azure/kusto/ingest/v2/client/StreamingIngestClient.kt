@@ -231,7 +231,7 @@ internal constructor(private val apiClient: KustoBaseApiClient) : IngestClient {
                 logger.info(
                     "Streaming ingestion from ${source::class.simpleName}: $name",
                 )
-                val data = source.data().readBytes()
+                val data = source.memoryBytes() ?: source.data().readBytes()
                 val contentSize = data.size
                 if (contentSize > maxSize) {
                     val message =

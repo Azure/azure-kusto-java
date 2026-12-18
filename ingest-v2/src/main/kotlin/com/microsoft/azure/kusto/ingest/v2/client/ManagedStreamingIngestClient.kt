@@ -447,6 +447,30 @@ internal constructor(
                 "Streaming ingestion outcome is unknown; not retrying or falling back to queued: {}",
                 SasRedactor.redact(ex.message),
             )
+            // A failing callback must not replace this error: another error
+            // could be retried or sent to queued ingestion.
+            try {
+                managedStreamingPolicy.streamingErrorCallback(
+                    source,
+                    database,
+                    table,
+                    props,
+                    ManagedStreamingRequestFailureDetails(
+                        exception = ex,
+                        isPermanent = true,
+                        errorCategory =
+                        ManagedStreamingErrorCategory
+                            .UNKNOWN_ERRORS,
+                    ),
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.warn(
+                    "streamingErrorCallback failed; the outcome is still unknown",
+                    SasRedactor.redactThrowable(e),
+                )
+            }
             return RetryDecision.Throw
         }
 

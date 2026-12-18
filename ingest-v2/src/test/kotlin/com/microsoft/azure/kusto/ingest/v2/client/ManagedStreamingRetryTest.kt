@@ -5,7 +5,9 @@ package com.microsoft.azure.kusto.ingest.v2.client
 import com.microsoft.azure.kusto.ingest.v2.KustoBaseApiClient
 import com.microsoft.azure.kusto.ingest.v2.apis.DefaultApi
 import com.microsoft.azure.kusto.ingest.v2.client.policy.DefaultManagedStreamingPolicy
+import com.microsoft.azure.kusto.ingest.v2.client.policy.ManagedStreamingErrorCategory
 import com.microsoft.azure.kusto.ingest.v2.client.policy.ManagedStreamingPolicy
+import com.microsoft.azure.kusto.ingest.v2.client.policy.ManagedStreamingRequestFailureDetails
 import com.microsoft.azure.kusto.ingest.v2.client.policy.ManagedStreamingRequestSuccessDetails
 import com.microsoft.azure.kusto.ingest.v2.common.ConfigurationCache
 import com.microsoft.azure.kusto.ingest.v2.common.CustomRetryPolicy
@@ -18,6 +20,7 @@ import com.microsoft.azure.kusto.ingest.v2.models.IngestRequestProperties
 import com.microsoft.azure.kusto.ingest.v2.source.FileSource
 import com.microsoft.azure.kusto.ingest.v2.source.IngestionSource
 import com.microsoft.azure.kusto.ingest.v2.source.LocalSource
+import com.microsoft.azure.kusto.ingest.v2.source.StreamSource
 import com.microsoft.azure.kusto.ingest.v2.uploader.IUploader
 import io.ktor.client.engine.HttpClientEngineBase
 import io.ktor.client.engine.HttpClientEngineConfig
@@ -36,10 +39,13 @@ import io.mockk.coVerify
 import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
+import java.io.ByteArrayInputStream
 import java.net.SocketException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -202,26 +208,45 @@ class ManagedStreamingRetryTest {
     fun `an unflagged 5xx is neither resent nor queued`(@TempDir dir: Path) {
         val engine = FakeEngine(HttpStatusCode.BadGateway)
         val uploader = mockk<IUploader>()
+        val reported = mutableListOf<ManagedStreamingErrorCategory>()
+        // The policy is told, and its failure does not hide the error.
+        val policy =
+            object : ManagedStreamingPolicy by oneRetryPolicy() {
+                override fun streamingErrorCallback(
+                    source: IngestionSource,
+                    database: String,
+                    table: String,
+                    props: IngestRequestProperties?,
+                    failureDetails: ManagedStreamingRequestFailureDetails,
+                ) {
+                    reported += failureDetails.errorCategory
+                    throw IllegalStateException("callback")
+                }
+            }
         assertThrows<IngestOutcomeUnknownException> {
             runBlocking {
-                client(engine, uploader, oneRetryPolicy())
+                client(engine, uploader, policy)
                     .ingestAsync("db", "tbl", csvFile(dir), null)
             }
         }
         assertEquals(1, engine.bodySizes.size, "${engine.bodySizes}")
+        assertEquals(
+            listOf(ManagedStreamingErrorCategory.UNKNOWN_ERRORS),
+            reported,
+        )
         coVerify(exactly = 0) { uploader.uploadAsync(any()) }
     }
 
     @Test
-    fun `the data kept in memory is released after ingestion`(
-        @TempDir dir: Path,
-    ) {
-        val source = csvFile(dir)
+    fun `after ingestion the source drops its copy and gets its stream back`() {
+        val stream = ByteArrayInputStream(ByteArray(1000) { 'a'.code.toByte() })
+        val source = StreamSource(stream, Format.csv, leaveOpen = true)
         runBlocking {
             client(FakeEngine(HttpStatusCode.OK), mockk(), oneRetryPolicy())
                 .ingestAsync("db", "tbl", source, null)
         }
-        assertEquals(0, source.data().apply { reset() }.available())
+        assertNull(source.memoryBytes())
+        assertSame(stream, source.data())
     }
 
     @Test
