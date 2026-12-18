@@ -458,9 +458,12 @@ internal constructor(
         table: String,
         tokenError: Throwable?,
     ): SubmitAttempt.Failed {
-        // Token acquisition also runs inside the call, so the failed
-        // connection may be to the identity service rather than the DM.
-        if (isConnectionNotEstablished(e)) {
+        // A failed token fetch means the request was not sent, even if the
+        // token error wraps a timeout or a refused connection. It is thrown
+        // unchanged and not retried here. Compare the error itself, as a
+        // nested call may have failed to get a token and recovered.
+        val tokenFailed = causeChain(e).any { it === tokenError }
+        if (!tokenFailed && isConnectionNotEstablished(e)) {
             return SubmitAttempt.Failed(
                 error =
                 IngestException(
@@ -473,10 +476,6 @@ internal constructor(
                 safeToResubmit = true,
             )
         }
-        // A failed token fetch means the request was not sent, even if the
-        // token error wraps a timeout. Compare the error itself, as a nested
-        // call may have failed to get a token and recovered.
-        val tokenFailed = causeChain(e).any { it === tokenError }
         if (!tokenFailed && causeChain(e).any { it is IOException }) {
             logger.error(
                 "Queued ingestion submission to {}.{} failed after the request may have reached the service: {}",

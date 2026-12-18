@@ -329,40 +329,67 @@ class QueuedSubmitRetryTest {
     }
 
     @Test
-    fun `token fetch timeout is not reported as an unknown outcome`() {
-        val tokenTimeout =
-            ClientAuthenticationException(
-                "token request timed out",
-                null,
-                SocketTimeoutException("Read timed out"),
-            )
-        val failingCredential = TokenCredential { Mono.error(tokenTimeout) }
+    fun `token fetch failures are thrown unchanged and not retried`() {
+        // A token error wrapping a timeout is not an unknown outcome, and
+        // one wrapping a refused connection is not retried here.
+        for (
+        tokenCause in
+        listOf(
+            SocketTimeoutException("Read timed out"),
+            ConnectException("Connection refused"),
+        )
+        ) {
+            val tokenError =
+                ClientAuthenticationException(
+                    "token request failed",
+                    null,
+                    tokenCause,
+                )
 
-        // Bearer token: the DM answers 401, then the token refresh fails.
-        val (bearerEngine, bearer) =
-            submit(
-                Reply.Http(
-                    HttpStatusCode.Unauthorized,
-                    wwwAuthenticate = "Bearer",
+            // Bearer token: the DM answers 401, then the token refresh fails.
+            val (bearerEngine, bearer) =
+                submit(
+                    Reply.Http(
+                        HttpStatusCode.Unauthorized,
+                        wwwAuthenticate = "Bearer",
+                    ),
+                    accepted,
+                    credential =
+                    TokenCredential { Mono.error(tokenError) },
+                )
+            assertEquals(1, bearerEngine.requestBodies.size, "$tokenCause")
+            val bearerError = bearer.exceptionOrNull()
+            assertTrue(
+                bearerError is ClientAuthenticationException,
+                "$bearerError",
+            )
+
+            // S2S token: fails before any request is sent.
+            var s2sCalls = 0
+            val (s2sEngine, s2s) =
+                submit(
+                    accepted,
+                    credential = TokenCredential { Mono.empty() },
+                    s2sToken = {
+                        s2sCalls++
+                        throw tokenError
+                    },
+                )
+            assertEquals(0, s2sEngine.requestBodies.size)
+            assertEquals(1, s2sCalls, "$tokenCause")
+            val s2sError = s2s.exceptionOrNull()
+            assertTrue(s2sError is ClientAuthenticationException, "$s2sError")
+        }
+
+        val failingCredential = TokenCredential {
+            Mono.error(
+                ClientAuthenticationException(
+                    "token request timed out",
+                    null,
+                    SocketTimeoutException("Read timed out"),
                 ),
-                accepted,
-                credential = failingCredential,
             )
-        assertEquals(1, bearerEngine.requestBodies.size)
-        val bearerError = bearer.exceptionOrNull()
-        assertTrue(bearerError is ClientAuthenticationException, "$bearerError")
-
-        // S2S token: fails before any request is sent.
-        val (s2sEngine, s2s) =
-            submit(
-                accepted,
-                credential = TokenCredential { Mono.empty() },
-                s2sToken = { throw tokenTimeout },
-            )
-        assertEquals(0, s2sEngine.requestBodies.size)
-        val s2sError = s2s.exceptionOrNull()
-        assertTrue(s2sError is ClientAuthenticationException, "$s2sError")
-
+        }
         // A nested call that failed to get a token and recovered does not
         // hide a lost response on the submit itself.
         val nestedEngine =
@@ -408,7 +435,12 @@ class QueuedSubmitRetryTest {
 
     @Test
     fun `connection failure message does not blame the DM`() {
-        val refused = Reply.Fail(ConnectException("Connection refused"))
+        val refused =
+            Reply.Fail(
+                ConnectException(
+                    "Connection refused: https://a.blob.core.windows.net/c/b?sig=secret",
+                ),
+            )
         val (engine, result) = submit(refused, refused, refused)
 
         assertEquals(3, engine.requestBodies.size)
@@ -416,6 +448,8 @@ class QueuedSubmitRetryTest {
         assertEquals(false, error.isPermanent)
         assertTrue(error.message.contains("Connection refused"), error.message)
         assertFalse(error.message.contains("ingest-test"), error.message)
+        // The message embeds the transport error; its SAS is removed.
+        assertFalse(error.message.contains("secret"), error.message)
     }
 
     @Test
