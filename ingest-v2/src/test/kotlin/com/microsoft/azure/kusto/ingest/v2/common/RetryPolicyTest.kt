@@ -246,17 +246,31 @@ class RetryPolicyTest {
             )
         val policy = CustomRetryPolicy(intervals)
 
-        assertEquals(Duration.ofSeconds(1), policy.moveNext(0u).interval)
-        assertEquals(Duration.ofSeconds(2), policy.moveNext(1u).interval)
-        assertEquals(Duration.ofSeconds(5), policy.moveNext(2u).interval)
-        assertFalse(policy.moveNext(3u).shouldRetry)
+        // Retry numbers count from 1, as every caller passes them.
+        assertEquals(Duration.ofSeconds(1), policy.moveNext(1u).interval)
+        assertEquals(Duration.ofSeconds(2), policy.moveNext(2u).interval)
+        assertEquals(Duration.ofSeconds(5), policy.moveNext(3u).interval)
+        assertFalse(policy.moveNext(4u).shouldRetry)
+        assertFalse(policy.moveNext(UInt.MAX_VALUE).shouldRetry)
+        assertThrows<IllegalArgumentException> { policy.moveNext(0u) }
+        assertFalse(CustomRetryPolicy(arrayOf()).moveNext(1u).shouldRetry)
     }
 
     @Test
-    fun `CustomRetryPolicy with empty intervals should not retry`() {
-        val policy = CustomRetryPolicy(arrayOf())
-
-        assertFalse(policy.moveNext(0u).shouldRetry)
+    fun `CustomRetryPolicy retries once per interval`() {
+        for (size in 0..3) {
+            var calls = 0
+            assertThrows<IllegalStateException> {
+                runBlocking {
+                    CustomRetryPolicy(Array(size) { Duration.ZERO })
+                        .runWithRetry<Unit>({ _ ->
+                            calls++
+                            throw IllegalStateException("fail")
+                        })
+                }
+            }
+            assertEquals(size + 1, calls, "intervals: $size")
+        }
     }
 
     @Test
