@@ -39,6 +39,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.PipedInputStream
@@ -47,6 +48,7 @@ import java.time.Clock
 import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.GZIPOutputStream
 
 /** Represents an abstract base class for uploaders to storage containers. */
@@ -255,6 +257,50 @@ abstract class ContainerUploaderBase(
             }
         }
 
+    /**
+     * The stream as seen by one upload attempt. [retire] succeeds only if the
+     * attempt never started reading, and afterwards it cannot read, so a late
+     * read from a failed attempt cannot take data from the next one.
+     */
+    internal class AttemptStream(stream: InputStream) :
+        FilterInputStream(stream) {
+        private val state = AtomicInteger(UNTOUCHED)
+
+        private fun startRead() {
+            state.compareAndSet(UNTOUCHED, READING)
+            if (state.get() == RETIRED) {
+                throw IOException("Upload attempt was abandoned")
+            }
+        }
+
+        override fun read(): Int {
+            startRead()
+            return super.read()
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            startRead()
+            return super.read(b, off, len)
+        }
+
+        override fun skip(n: Long): Long {
+            startRead()
+            return super.skip(n)
+        }
+
+        override fun close() {
+            if (state.get() != RETIRED) super.close()
+        }
+
+        fun retire(): Boolean = state.compareAndSet(UNTOUCHED, RETIRED)
+
+        private companion object {
+            const val UNTOUCHED = 0
+            const val READING = 1
+            const val RETIRED = 2
+        }
+    }
+
     /** Helper class to hold compressed stream and its completion job */
     private data class CompressedStreamResult(
         val stream: InputStream,
@@ -302,6 +348,7 @@ abstract class ContainerUploaderBase(
         var lastException: Exception?
 
         while (true) {
+            val attemptStream = AttemptStream(stream)
             try {
                 val container = containers[containerIndex]
 
@@ -318,7 +365,7 @@ abstract class ContainerUploaderBase(
                 val blobUrl =
                     uploadToContainer(
                         name = name,
-                        stream = stream,
+                        stream = attemptStream,
                         container = container,
                         maxConcurrency = effectiveMaxConcurrency,
                     )
@@ -370,6 +417,16 @@ abstract class ContainerUploaderBase(
                     )
                     throw IngestException(
                         "Upload failed after $retryNumber attempts to ${containers.size} container(s)",
+                        isPermanent = false,
+                        cause = lastException,
+                    )
+                }
+
+                // A new attempt would read the stream from where this one
+                // stopped and upload only the rest of the data.
+                if (!attemptStream.retire()) {
+                    throw IngestException(
+                        "Upload failed after it started reading the data, so it was not retried with the same stream. Retry with a new source.",
                         isPermanent = false,
                         cause = lastException,
                     )

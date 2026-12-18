@@ -76,6 +76,18 @@ class RetryPolicyTest {
                     },
                 ),
             )
+        // Or added later to the redacted public cause, not the original one.
+        val publicSuppressed =
+            IngestException(
+                "submit failed",
+                RuntimeException(
+                    "https://a.blob.core.windows.net/c/e?sig=secret",
+                ),
+            )
+        assertTrue(publicSuppressed.cause !== publicSuppressed.rawCause)
+        publicSuppressed.cause!!.addSuppressed(
+            IngestOutcomeUnknownException("lost response"),
+        )
         // A callback asking to retry must not cause a resend either.
         val callbacks =
             listOf<((UInt, Exception, Boolean) -> RetryDecision)?>(
@@ -94,6 +106,7 @@ class RetryPolicyTest {
             reRedacted,
             suppressed,
             suppressedRestored,
+            publicSuppressed,
         )
         ) {
             for (callback in callbacks) {

@@ -11,10 +11,11 @@ import java.util.concurrent.CancellationException
 /**
  * [error] and all of its causes, outermost first, each once, so a cause loop
  * cannot run forever. With [withSuppressed], suppressed exceptions (and their
- * causes) are included too. For an [IngestException] the original cause is
- * followed, as the public one may be a redacted copy of another type. Returns
- * unredacted exceptions: use only to classify, and keep it hidden from Java
- * callers ([JvmSynthetic]).
+ * causes) are included too. For an [IngestException] both the original cause
+ * and the public one are followed, as the public one may be a redacted copy of
+ * another type, with its own suppressed exceptions. Returns unredacted
+ * exceptions: use only to classify, and keep it hidden from Java callers
+ * ([JvmSynthetic]).
  */
 @JvmSynthetic
 internal fun causeChain(
@@ -27,9 +28,8 @@ internal fun causeChain(
         val current = pending.removeFirst()
         if (!seen.add(current)) continue
         yield(current)
-        ((current as? IngestException)?.rawCause ?: current.cause)?.let {
-            pending.add(it)
-        }
+        (current as? IngestException)?.rawCause?.let { pending.add(it) }
+        current.cause?.let { pending.add(it) }
         if (withSuppressed) pending.addAll(current.suppressed)
     }
 }
