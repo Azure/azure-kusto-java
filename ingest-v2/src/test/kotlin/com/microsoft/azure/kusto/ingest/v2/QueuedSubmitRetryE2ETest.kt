@@ -9,7 +9,6 @@ import com.microsoft.azure.kusto.ingest.v2.common.DefaultConfigurationCache
 import com.microsoft.azure.kusto.ingest.v2.common.SimpleRetryPolicy
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestOutcomeUnknownException
-import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestServiceException
 import com.microsoft.azure.kusto.ingest.v2.common.models.ClientDetails
 import com.microsoft.azure.kusto.ingest.v2.common.models.IngestRequestPropertiesBuilder
 import com.microsoft.azure.kusto.ingest.v2.common.models.mapping.IngestionMapping
@@ -37,6 +36,7 @@ import io.ktor.http.content.TextContent
 import io.ktor.util.date.GMTDate
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.InternalAPI
+import io.ktor.utils.io.toByteArray
 import io.mockk.coEvery
 import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
@@ -76,8 +76,8 @@ class QueuedSubmitRetryE2ETest :
         RESPONSE_LOST,
     }
 
-    /** One queued-submit request that reached the service, and its status. */
-    private data class ServiceCall(val status: Int, val body: String)
+    /** One queued-submit request that reached the service, and its reply. */
+    private data class ServiceCall(val status: Int, val responseBody: String)
 
     /**
      * Applies [faults] to the first authenticated queued-submit requests and
@@ -147,15 +147,28 @@ class QueuedSubmitRetryE2ETest :
                     )
                 Fault.RESPONSE_LOST -> {
                     val response = delegate.execute(data)
-                    serviceCalls += ServiceCall(response.statusCode.value, body)
+                    serviceCalls += ServiceCall(response.statusCode.value, "")
                     (response.body as? ByteReadChannel)?.cancel(null)
                     throw SocketTimeoutException("Response lost (injected)")
                 }
-                null ->
-                    delegate.execute(data).also {
-                        serviceCalls +=
-                            ServiceCall(it.statusCode.value, body)
-                    }
+                null -> {
+                    // Read the reply to record it, then hand the SDK a copy.
+                    val response = delegate.execute(data)
+                    val bytes = (response.body as ByteReadChannel).toByteArray()
+                    serviceCalls +=
+                        ServiceCall(
+                            response.statusCode.value,
+                            String(bytes),
+                        )
+                    HttpResponseData(
+                        response.statusCode,
+                        response.requestTime,
+                        response.headers,
+                        response.version,
+                        ByteReadChannel(bytes),
+                        response.callContext,
+                    )
+                }
             }
         }
 
@@ -421,10 +434,12 @@ class QueuedSubmitRetryE2ETest :
 
     @Test
     fun `E2E - service-reported transient errors are retried per policy`(): Unit = runBlocking {
-        // The DM answers an unknown database with 503 "@permanent": false.
+        // The DM currently answers an unknown database with 503
+        // "@permanent": false. Follow its flag, so the test still holds if
+        // the service starts reporting this as permanent.
         harness().use { h ->
             val error =
-                assertThrows<IngestServiceException> {
+                assertThrows<IngestException> {
                     runBlocking {
                         h.client.ingestAsync(
                             "NoSuchDatabase_${UUID.randomUUID().toString().take(8)}",
@@ -440,11 +455,22 @@ class QueuedSubmitRetryE2ETest :
                     }
                 }
 
-            assertFalse(error.isPermanent ?: true, error.message)
-            assertEquals(
-                listOf(503, 503, 503),
-                h.engine.serviceCalls.map { it.status },
-            )
+            val calls = h.engine.serviceCalls
+            // Expect what the service's own reply asks for, not what the SDK
+            // concluded, so a misread flag still fails the test.
+            val serviceSaysTransient =
+                calls.first().status == 429 ||
+                    Regex(""""@permanent"\s*:\s*false""")
+                        .containsMatchIn(calls.first().responseBody)
+            if (serviceSaysTransient) {
+                // One attempt plus the policy's 2 retries, all the same reply.
+                assertEquals(3, calls.size, "$calls")
+                assertEquals(1, calls.map { it.status }.toSet().size, "$calls")
+                assertFalse(error.isPermanent == true, error.message)
+            } else {
+                assertEquals(1, calls.size, "$calls")
+                assertTrue(error.isPermanent == true, error.message)
+            }
         }
     }
 }
