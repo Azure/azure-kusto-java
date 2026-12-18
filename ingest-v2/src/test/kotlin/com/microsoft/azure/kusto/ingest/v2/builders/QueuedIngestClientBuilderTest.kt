@@ -4,6 +4,7 @@ package com.microsoft.azure.kusto.ingest.v2.builders
 
 import com.azure.core.credential.TokenCredential
 import com.microsoft.azure.kusto.ingest.v2.common.DefaultConfigurationCache
+import com.microsoft.azure.kusto.ingest.v2.common.NoRetryPolicy
 import com.microsoft.azure.kusto.ingest.v2.common.models.ClientDetails
 import com.microsoft.azure.kusto.ingest.v2.uploader.IUploader
 import io.mockk.mockk
@@ -11,6 +12,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertSame
 
 class QueuedIngestClientBuilderTest {
 
@@ -134,6 +136,16 @@ class QueuedIngestClientBuilderTest {
                 .withAuthentication(mockTokenCredential)
                 .build()
         assertNotNull(client)
+    }
+
+    @Test
+    fun `withQueuedSubmitRetryPolicy reaches the client`() {
+        val client =
+            QueuedIngestClientBuilder.create(validDmUrl)
+                .withAuthentication(mockTokenCredential)
+                .withQueuedSubmitRetryPolicy(NoRetryPolicy)
+                .build()
+        assertSame(NoRetryPolicy, client.submitRetryPolicy)
     }
 
     @Test

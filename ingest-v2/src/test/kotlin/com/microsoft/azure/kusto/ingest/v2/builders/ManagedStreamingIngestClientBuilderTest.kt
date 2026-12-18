@@ -4,12 +4,14 @@ package com.microsoft.azure.kusto.ingest.v2.builders
 
 import com.azure.core.credential.TokenCredential
 import com.microsoft.azure.kusto.ingest.v2.client.policy.ManagedStreamingPolicy
+import com.microsoft.azure.kusto.ingest.v2.common.NoRetryPolicy
 import com.microsoft.azure.kusto.ingest.v2.uploader.IUploader
 import io.mockk.mockk
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertSame
 
 class ManagedStreamingIngestClientBuilderTest {
 
@@ -49,6 +51,16 @@ class ManagedStreamingIngestClientBuilderTest {
                 .withAuthentication(mockTokenCredential)
                 .build()
         assertNotNull(client)
+    }
+
+    @Test
+    fun `withQueuedSubmitRetryPolicy reaches the queued fallback client`() {
+        val client =
+            ManagedStreamingIngestClientBuilder.create(validDmUrl)
+                .withAuthentication(mockTokenCredential)
+                .withQueuedSubmitRetryPolicy(NoRetryPolicy)
+                .build()
+        assertSame(NoRetryPolicy, client.queuedIngestClient.submitRetryPolicy)
     }
 
     @Test

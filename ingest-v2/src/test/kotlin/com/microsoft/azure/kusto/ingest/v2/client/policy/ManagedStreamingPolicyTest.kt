@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 package com.microsoft.azure.kusto.ingest.v2.client.policy
 
+import com.microsoft.azure.kusto.ingest.v2.MANAGED_STREAMING_RETRY_DELAYS_SECONDS
 import com.microsoft.azure.kusto.ingest.v2.models.Format
 import com.microsoft.azure.kusto.ingest.v2.models.IngestRequestProperties
 import com.microsoft.azure.kusto.ingest.v2.source.CompressionType
@@ -463,10 +464,24 @@ class ManagedStreamingPolicyTest {
             DefaultManagedStreamingPolicy.createDefaultRetryPolicy()
 
         assertNotNull(retryPolicy)
-        // Should allow retries initially
-        val retry = retryPolicy.moveNext(0u)
-        assertTrue(retry.shouldRetry)
-        assertTrue(retry.interval > Duration.ZERO)
+        // One retry per documented delay (1s, 2s, 4s plus jitter).
+        MANAGED_STREAMING_RETRY_DELAYS_SECONDS.forEachIndexed { i, seconds ->
+            val retry = retryPolicy.moveNext((i + 1).toUInt())
+            assertTrue(retry.shouldRetry)
+            assertTrue(retry.interval >= Duration.ofSeconds(seconds))
+            assertTrue(retry.interval < Duration.ofSeconds(seconds + 1))
+        }
+        assertFalse(
+            retryPolicy
+                .moveNext(
+                    (
+                        MANAGED_STREAMING_RETRY_DELAYS_SECONDS.size +
+                            1
+                        )
+                        .toUInt(),
+                )
+                .shouldRetry,
+        )
     }
 
     @Test

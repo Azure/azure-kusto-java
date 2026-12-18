@@ -11,8 +11,11 @@ const val UPLOAD_MAX_SINGLE_SIZE_BYTES: Long = 256 * 1024 * 1024
 // Request timeout in milliseconds for Kusto API HTTP requests
 const val KUSTO_API_REQUEST_TIMEOUT_MS: Long = 60_000
 
-// Connection timeout in milliseconds for Kusto API HTTP requests
-const val KUSTO_API_CONNECT_TIMEOUT_MS: Long = 60_000
+// Connection timeout in milliseconds for Kusto API HTTP requests. Keep it well
+// below the request timeout: Ktor starts the request timer before connecting,
+// so with equal values a stalled connect can surface as a request timeout,
+// which a queued submit must treat as "outcome unknown" and not retry.
+const val KUSTO_API_CONNECT_TIMEOUT_MS: Long = 30_000
 
 // Socket timeout in milliseconds for Kusto API HTTP requests
 const val KUSTO_API_SOCKET_TIMEOUT_MS: Long = 60_000
@@ -31,6 +34,17 @@ const val INGEST_RETRY_POLICY_DEFAULT_INTERVAL_SECONDS: Long = 10
 
 // Default total number of retries for SimpleRetryPolicy
 const val INGEST_RETRY_POLICY_DEFAULT_TOTAL_RETRIES: Int = 3
+
+// Queued ingestion submission (DM API) retries: 3 attempts in total, 10s apart,
+// matching the .NET ingest-v2 client.
+const val QUEUED_SUBMIT_RETRY_INTERVAL_SECONDS: Long = 10
+const val QUEUED_SUBMIT_RETRY_TOTAL_RETRIES: Int = 2
+
+// Retry-After values above this are not waited for; the error is surfaced.
+const val QUEUED_SUBMIT_MAX_RETRY_AFTER_SECONDS: Long = 60
+
+// Random jitter added to each queued submission retry delay
+const val QUEUED_SUBMIT_RETRY_JITTER_MS: Long = 1000
 
 // Default timeout for blob upload operations (1 hour)
 const val BLOB_UPLOAD_TIMEOUT_HOURS: Long = 1

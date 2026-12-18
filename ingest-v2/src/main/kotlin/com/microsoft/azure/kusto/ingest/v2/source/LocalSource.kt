@@ -3,6 +3,7 @@
 package com.microsoft.azure.kusto.ingest.v2.source
 
 import com.microsoft.azure.kusto.ingest.v2.models.Format
+import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.util.UUID
 
@@ -40,6 +41,41 @@ abstract class LocalSource(
         if (!leaveOpen) {
             mStream?.close()
         }
+    }
+
+    /**
+     * Reads the data into memory, so it can be read again from the start with
+     * `data().reset()`. Closes the original stream unless [leaveOpen].
+     */
+    internal fun readIntoMemory() {
+        val stream = data()
+        val bytes =
+            if (leaveOpen) {
+                stream.readBytes()
+            } else {
+                stream.use { it.readBytes() }
+            }
+        original = stream
+        memory = bytes
+        mStream = ByteArrayInputStream(bytes)
+    }
+
+    private var memory: ByteArray? = null
+    private var original: InputStream? = null
+
+    /** The data kept by [readIntoMemory], or null if it was not read. */
+    internal fun memoryBytes(): ByteArray? = memory
+
+    /**
+     * Drops the data kept by [readIntoMemory] and puts back the original
+     * stream, which has been read to its end (and closed unless [leaveOpen]).
+     * Does nothing if the data was not read into memory.
+     */
+    internal fun releaseMemory() {
+        if (memory == null) return
+        mStream = original
+        memory = null
+        original = null
     }
 
     /** Generates a unique blob name for upload. */

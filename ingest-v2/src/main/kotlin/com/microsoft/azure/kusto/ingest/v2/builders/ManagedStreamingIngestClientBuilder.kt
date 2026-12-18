@@ -3,10 +3,12 @@
 package com.microsoft.azure.kusto.ingest.v2.builders
 
 import com.microsoft.azure.kusto.ingest.v2.IngestClientBase
+import com.microsoft.azure.kusto.ingest.v2.client.DEFAULT_QUEUED_SUBMIT_RETRY_POLICY
 import com.microsoft.azure.kusto.ingest.v2.client.ManagedStreamingIngestClient
 import com.microsoft.azure.kusto.ingest.v2.client.policy.DefaultManagedStreamingPolicy.Companion.DEFAULT_MANAGED_STREAMING_POLICY
 import com.microsoft.azure.kusto.ingest.v2.client.policy.ManagedStreamingPolicy
 import com.microsoft.azure.kusto.ingest.v2.common.DefaultConfigurationCache
+import com.microsoft.azure.kusto.ingest.v2.common.IngestRetryPolicy
 import com.microsoft.azure.kusto.ingest.v2.common.models.ClientDetails
 import com.microsoft.azure.kusto.ingest.v2.uploader.IUploader
 
@@ -16,6 +18,9 @@ private constructor(private val dmUrl: String) :
     override fun self(): ManagedStreamingIngestClientBuilder = this
 
     private var managedStreamingPolicy: ManagedStreamingPolicy? = null
+
+    private var queuedSubmitRetryPolicy: IngestRetryPolicy =
+        DEFAULT_QUEUED_SUBMIT_RETRY_POLICY
 
     companion object {
         @JvmStatic
@@ -40,6 +45,18 @@ private constructor(private val dmUrl: String) :
         managedStreamingPolicy: ManagedStreamingPolicy,
     ): ManagedStreamingIngestClientBuilder {
         this.managedStreamingPolicy = managedStreamingPolicy
+        return this
+    }
+
+    /**
+     * Sets the retry policy used when the queued path submits the ingestion
+     * request to the Data Management service (see
+     * [QueuedIngestClientBuilder.withQueuedSubmitRetryPolicy]).
+     */
+    fun withQueuedSubmitRetryPolicy(
+        retryPolicy: IngestRetryPolicy,
+    ): ManagedStreamingIngestClientBuilder {
+        this.queuedSubmitRetryPolicy = retryPolicy
         return this
     }
 
@@ -83,6 +100,7 @@ private constructor(private val dmUrl: String) :
                 )
                 .withAuthentication(this.tokenCredential!!)
                 .withUploader(effectiveUploader, closeUploader)
+                .withQueuedSubmitRetryPolicy(queuedSubmitRetryPolicy)
                 .apply {
                     s2sTokenProvider?.let { provider ->
                         s2sFabricPrivateLinkAccessContext?.let { context,
