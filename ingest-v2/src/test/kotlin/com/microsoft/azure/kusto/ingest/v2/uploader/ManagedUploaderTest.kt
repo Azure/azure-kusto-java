@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 package com.microsoft.azure.kusto.ingest.v2.uploader
 
+import com.microsoft.azure.kusto.ingest.v2.STREAM_PIPE_BUFFER_SIZE_BYTES
 import com.microsoft.azure.kusto.ingest.v2.common.CachedConfigurationData
 import com.microsoft.azure.kusto.ingest.v2.common.ConfigurationCache
 import com.microsoft.azure.kusto.ingest.v2.common.CustomRetryPolicy
@@ -26,6 +27,7 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.CsvSource
@@ -37,6 +39,7 @@ import java.nio.file.Files
 import java.nio.file.Paths
 import java.time.Duration
 import java.time.OffsetDateTime
+import kotlin.random.Random
 
 class ManagedUploaderTest {
 
@@ -401,6 +404,39 @@ class ManagedUploaderTest {
             uploader.uploadAsync(csvSource(CompressionType.GZIP))
             assertEquals(listOf(1000), bodySizes)
         }
+
+    /** CSV that gzip cannot shrink below the 1 MiB compression pipe. */
+    private fun largeCsvSource() =
+        StreamSource(
+            ByteArrayInputStream(
+                ByteArray(3 * 1024 * 1024).also {
+                    Random(1).nextBytes(it)
+                },
+            ),
+            Format.csv,
+        )
+
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    fun upload_compressedDataLargerThanThePipe() =
+        withBlobServer(201) { path, bodySizes ->
+            uploader(listOf(ContainerInfo(path = path)))
+                .uploadAsync(largeCsvSource())
+            assertTrue(
+                bodySizes.single() > STREAM_PIPE_BUFFER_SIZE_BYTES,
+                "uploads: $bodySizes",
+            )
+        }
+
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    fun upload_failureStopsCompressionWaitingOnAFullPipe() {
+        // No attempt reads the pipe, so compression blocks once it is full.
+        val uploader = uploader(listOf(ContainerInfo(path = "not a url?sv=x")))
+        assertThrows<IngestException> {
+            runBlocking { uploader.uploadAsync(largeCsvSource()) }
+        }
+    }
 
     @Test
     fun attemptStream_retiresOnlyWhenUntouched() {

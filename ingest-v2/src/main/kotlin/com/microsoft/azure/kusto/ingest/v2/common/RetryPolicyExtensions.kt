@@ -44,9 +44,28 @@ suspend fun <T> IngestRetryPolicy.runWithRetry(
                 causeChain(ex, withSuppressed = true).any {
                     it.isOutcomeUnknown()
                 }
-            onError?.invoke(attempt, ex, isPermanent)
+
+            // After an unknown outcome a failing callback must not replace the
+            // error: a caller (or an outer retry) could then resend the data.
+            fun <R> guarded(default: R, callback: () -> R): R =
+                try {
+                    callback()
+                } catch (callbackError: Exception) {
+                    if (!isPermanent || callbackError.isCancellation()) {
+                        throw callbackError
+                    }
+                    ex.addSuppressed(
+                        SasRedactor.redactThrowable(callbackError),
+                    )
+                    default
+                }
+            fun trace(message: String) =
+                guarded(Unit) { tracer?.invoke(message) }
+            guarded(Unit) { onError?.invoke(attempt, ex, isPermanent) }
             val requested =
-                shouldRetry?.invoke(attempt, ex, isPermanent)
+                guarded(RetryDecision.Throw) {
+                    shouldRetry?.invoke(attempt, ex, isPermanent)
+                }
                     ?: if (isPermanent) {
                         RetryDecision.Throw
                     } else {
@@ -62,14 +81,14 @@ suspend fun <T> IngestRetryPolicy.runWithRetry(
 
             when (decision) {
                 RetryDecision.Throw -> {
-                    tracer?.invoke(
+                    trace(
                         "Decision to throw on attempt $attempt. Is Permanent: $isPermanent. Exception: ${SasRedactor.redact(ex.message)}",
                     )
                     throw ex
                 }
 
                 RetryDecision.Break -> {
-                    tracer?.invoke(
+                    trace(
                         "Breaking out of retry loop early, on attempt $attempt. Exception: ${SasRedactor.redact(ex.message)}",
                     )
                     return null
@@ -78,13 +97,13 @@ suspend fun <T> IngestRetryPolicy.runWithRetry(
                 else -> {
                     val (shouldRetry, delayDuration) = this.moveNext(attempt)
                     if (!shouldRetry) {
-                        tracer?.invoke(
+                        trace(
                             "Retry policy exhausted on attempt $attempt. No more retries will be attempted. throwOnExhaustedRetries: $throwOnExhaustedRetries. Exception: ${SasRedactor.redact(ex.message)}",
                         )
                         if (throwOnExhaustedRetries) throw ex
                         return null
                     }
-                    tracer?.invoke(
+                    trace(
                         "Transient error occurred: ${SasRedactor.redact(ex.message)}. Retrying attempt $attempt.",
                     )
                     if (decision != RetryDecision.ContinueWithoutDelay) {

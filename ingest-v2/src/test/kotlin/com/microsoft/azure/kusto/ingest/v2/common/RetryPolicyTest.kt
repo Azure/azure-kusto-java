@@ -129,6 +129,58 @@ class RetryPolicyTest {
     }
 
     @Test
+    fun `a failing callback does not hide an unknown outcome from an outer retry`() {
+        val fail: (UInt, Exception, Boolean) -> Nothing = { _, _, _ ->
+            throw IllegalStateException("callback")
+        }
+        for (callback in listOf("onError", "shouldRetry", "tracer")) {
+            var calls = 0
+            val error =
+                assertThrows<Exception> {
+                    runBlocking {
+                        SimpleRetryPolicy(Duration.ZERO, 3)
+                            .runWithRetry({ _ ->
+                                SimpleRetryPolicy(Duration.ZERO, 3)
+                                    .runWithRetry<Unit>(
+                                        { _ ->
+                                            calls++
+                                            throw IngestOutcomeUnknownException(
+                                                "lost response",
+                                            )
+                                        },
+                                        onError =
+                                        fail.takeIf {
+                                            callback ==
+                                                "onError"
+                                        },
+                                        shouldRetry =
+                                        fail.takeIf {
+                                            callback ==
+                                                "shouldRetry"
+                                        },
+                                        tracer = { _: String ->
+                                            if (
+                                                callback ==
+                                                "tracer"
+                                            ) {
+                                                throw IllegalStateException(
+                                                    "tracer",
+                                                )
+                                            }
+                                        },
+                                    )
+                            })
+                    }
+                }
+            assertTrue(
+                error is IngestOutcomeUnknownException,
+                "$callback: $error",
+            )
+            assertEquals(1, calls, callback)
+        }
+    }
+
+    @Test
     fun `runWithRetry does not resend after a timeout inside the action`() {
         var calls = 0
         assertThrows<TimeoutCancellationException> {
