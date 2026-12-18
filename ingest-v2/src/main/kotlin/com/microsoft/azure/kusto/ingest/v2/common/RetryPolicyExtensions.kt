@@ -36,13 +36,20 @@ suspend fun <T> IngestRetryPolicy.runWithRetry(
             val isPermanent =
                 causeChain(ex).any { it is IngestOutcomeUnknownException }
             onError?.invoke(attempt, ex, isPermanent)
-            val decision =
+            val requested =
                 shouldRetry?.invoke(attempt, ex, isPermanent)
                     ?: if (isPermanent) {
                         RetryDecision.Throw
                     } else {
                         RetryDecision.Continue
                     }
+            // A callback may stop, but never resend after an unknown outcome.
+            val decision =
+                if (isPermanent && requested != RetryDecision.Break) {
+                    RetryDecision.Throw
+                } else {
+                    requested
+                }
 
             when (decision) {
                 RetryDecision.Throw -> {

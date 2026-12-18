@@ -24,18 +24,30 @@ class RetryPolicyTest {
             (1..12).fold<Int, Exception>(unknown) { cause, _ ->
                 RuntimeException(cause)
             }
+        // A callback asking to retry must not cause a resend either.
+        val callbacks =
+            listOf<((UInt, Exception, Boolean) -> RetryDecision)?>(
+                null,
+                { _, _, _ -> RetryDecision.Continue },
+                { _, _, _ -> RetryDecision.ContinueWithoutDelay },
+            )
         for (error in listOf(unknown, ExecutionException(unknown), deep)) {
-            var calls = 0
-            assertThrows<Exception> {
-                runBlocking {
-                    SimpleRetryPolicy(Duration.ZERO, 3)
-                        .runWithRetry<Unit>({
-                            calls++
-                            throw error
-                        })
+            for (callback in callbacks) {
+                var calls = 0
+                assertThrows<Exception> {
+                    runBlocking {
+                        SimpleRetryPolicy(Duration.ZERO, 3)
+                            .runWithRetry<Unit>(
+                                { _ ->
+                                    calls++
+                                    throw error
+                                },
+                                shouldRetry = callback,
+                            )
+                    }
                 }
+                assertEquals(1, calls, "$error, callback $callback")
             }
-            assertEquals(1, calls, "$error")
         }
     }
 
