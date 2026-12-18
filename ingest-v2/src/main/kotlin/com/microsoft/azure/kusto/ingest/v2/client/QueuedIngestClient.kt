@@ -23,6 +23,7 @@ import com.microsoft.azure.kusto.ingest.v2.common.models.IngestRequestProperties
 import com.microsoft.azure.kusto.ingest.v2.common.models.withFormatFromSource
 import com.microsoft.azure.kusto.ingest.v2.common.utils.IngestionResultUtils
 import com.microsoft.azure.kusto.ingest.v2.common.utils.SasRedactor
+import com.microsoft.azure.kusto.ingest.v2.common.utils.causeChain
 import com.microsoft.azure.kusto.ingest.v2.infrastructure.HttpResponse
 import com.microsoft.azure.kusto.ingest.v2.models.Blob
 import com.microsoft.azure.kusto.ingest.v2.models.BlobStatus
@@ -1084,11 +1085,6 @@ val DEFAULT_QUEUED_SUBMIT_RETRY_POLICY: IngestRetryPolicy =
         ),
         totalRetries = QUEUED_SUBMIT_RETRY_TOTAL_RETRIES,
     )
-
-/** The error and its causes, bounded in case of a cause cycle. */
-private fun causeChain(error: Throwable): Sequence<Throwable> =
-    generateSequence(error) { it.cause.takeIf { cause -> cause !== it } }
-        .take(10)
 
 /**
  * True when the failure happened while opening the connection, so the request

@@ -4,6 +4,7 @@ package com.microsoft.azure.kusto.ingest.v2.common
 
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestOutcomeUnknownException
 import com.microsoft.azure.kusto.ingest.v2.common.utils.SasRedactor
+import com.microsoft.azure.kusto.ingest.v2.common.utils.causeChain
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 
@@ -33,9 +34,7 @@ suspend fun <T> IngestRetryPolicy.runWithRetry(
             // Resending after an unknown outcome could ingest the data twice.
             // Causes are checked too, as future.get() wraps the error.
             val isPermanent =
-                generateSequence<Throwable>(ex) { it.cause }
-                    .take(10)
-                    .any { it is IngestOutcomeUnknownException }
+                causeChain(ex).any { it is IngestOutcomeUnknownException }
             onError?.invoke(attempt, ex, isPermanent)
             val decision =
                 shouldRetry?.invoke(attempt, ex, isPermanent)

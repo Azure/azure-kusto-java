@@ -292,6 +292,14 @@ class QueuedSubmitRetryTest {
                         SocketTimeoutException("Read timed out"),
                     ),
                 ),
+                // Wrapped many times over.
+                Reply.Fail(
+                    (1..12).fold<Int, Exception>(
+                        SocketTimeoutException("Read timed out"),
+                    ) { cause, _ ->
+                        RuntimeException(cause)
+                    },
+                ),
                 // Gateway error without the service's transient flag.
                 Reply.Http(HttpStatusCode.BadGateway, "bad gateway"),
             )

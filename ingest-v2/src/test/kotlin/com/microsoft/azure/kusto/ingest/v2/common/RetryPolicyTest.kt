@@ -3,6 +3,7 @@
 package com.microsoft.azure.kusto.ingest.v2.common
 
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestOutcomeUnknownException
+import com.microsoft.azure.kusto.ingest.v2.common.utils.causeChain
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.assertThrows
 import java.time.Duration
@@ -19,7 +20,11 @@ class RetryPolicyTest {
     fun `runWithRetry does not resend after an unknown outcome`() {
         val unknown = IngestOutcomeUnknownException("lost response")
         // future.get() wraps the error in an ExecutionException.
-        for (error in listOf(unknown, ExecutionException(unknown))) {
+        val deep =
+            (1..12).fold<Int, Exception>(unknown) { cause, _ ->
+                RuntimeException(cause)
+            }
+        for (error in listOf(unknown, ExecutionException(unknown), deep)) {
             var calls = 0
             assertThrows<Exception> {
                 runBlocking {
@@ -32,6 +37,15 @@ class RetryPolicyTest {
             }
             assertEquals(1, calls, "$error")
         }
+    }
+
+    @Test
+    fun `causeChain stops when a cause repeats`() {
+        val first = RuntimeException("first")
+        val second = RuntimeException("second", first)
+        first.initCause(second)
+
+        assertEquals(listOf(first, second), causeChain(first).toList())
     }
 
     @Test
