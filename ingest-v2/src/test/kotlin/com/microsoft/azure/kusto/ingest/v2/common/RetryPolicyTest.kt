@@ -4,7 +4,10 @@ package com.microsoft.azure.kusto.ingest.v2.common
 
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestOutcomeUnknownException
 import com.microsoft.azure.kusto.ingest.v2.common.utils.causeChain
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.assertThrows
 import java.time.Duration
 import java.util.concurrent.ExecutionException
@@ -49,6 +52,26 @@ class RetryPolicyTest {
                 assertEquals(1, calls, "$error, callback $callback")
             }
         }
+    }
+
+    @Test
+    fun `runWithRetry does not resend after a timeout inside the action`() {
+        var calls = 0
+        assertThrows<TimeoutCancellationException> {
+            runBlocking {
+                SimpleRetryPolicy(Duration.ZERO, 3)
+                    .runWithRetry<Unit>(
+                        { _ ->
+                            calls++
+                            withTimeout(1) { delay(1_000) }
+                        },
+                        shouldRetry = { _, _, _ ->
+                            RetryDecision.Continue
+                        },
+                    )
+            }
+        }
+        assertEquals(1, calls)
     }
 
     @Test

@@ -30,6 +30,10 @@ suspend fun <T> IngestRetryPolicy.runWithRetry(
     while (true) {
         try {
             return action(attempt)
+        } catch (ex: CancellationException) {
+            // Cancelled or timed out (e.g. withTimeout in the action): the
+            // request may already have been accepted, so never resend.
+            throw ex
         } catch (ex: Exception) {
             // Resending after an unknown outcome could ingest the data twice.
             // Causes are checked too, as future.get() wraps the error.
