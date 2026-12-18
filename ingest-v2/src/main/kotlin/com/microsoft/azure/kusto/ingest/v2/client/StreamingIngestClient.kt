@@ -463,6 +463,17 @@ internal constructor(private val apiClient: KustoBaseApiClient) : IngestClient {
 
             logger.error(errorMessage)
 
+            // As for queued submits: a server error without the service's
+            // flag may come from a gateway after the data was accepted.
+            if (response.status >= 500 && errorDetails?.permanent == null) {
+                throw IngestOutcomeUnknownException(
+                    message =
+                    "$errorMessage The service may have accepted the data; " +
+                        "resending may ingest it twice.",
+                    failureCode = response.status,
+                )
+            }
+
             // Determine if the error is permanent based on the parsed response
             val isPermanent = errorDetails?.permanent ?: true
             val failureCode = errorDetails?.failureCode ?: response.status
@@ -537,8 +548,7 @@ internal constructor(private val apiClient: KustoBaseApiClient) : IngestClient {
             val type = errorObject["@type"]?.jsonPrimitive?.content
             val description = errorObject["@message"]?.jsonPrimitive?.content
             val failureCode = errorObject["@failureCode"]?.jsonPrimitive?.int
-            val permanent =
-                errorObject["@permanent"]?.jsonPrimitive?.boolean ?: true
+            val permanent = errorObject["@permanent"]?.jsonPrimitive?.boolean
 
             KustoErrorDetails(
                 code = code,
@@ -592,6 +602,6 @@ private data class KustoErrorDetails(
     val description: String?,
     /** The HTTP failure code (from @failureCode field) */
     val failureCode: Int?,
-    /** Whether the error is permanent (from @permanent field) */
-    val permanent: Boolean,
+    /** Whether the error is permanent (from @permanent field), if given */
+    val permanent: Boolean?,
 )

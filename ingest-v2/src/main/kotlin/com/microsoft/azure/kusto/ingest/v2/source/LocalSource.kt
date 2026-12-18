@@ -55,7 +55,20 @@ abstract class LocalSource(
             } else {
                 original.use { it.readBytes() }
             }
-        mStream = ByteArrayInputStream(bytes)
+        mStream = ByteArrayInputStream(bytes).also { memory = it }
+    }
+
+    private var memory: InputStream? = null
+
+    /**
+     * Drops the data kept by [readIntoMemory]; the source then reads as empty.
+     * Does nothing if the data was not read into memory.
+     */
+    internal fun releaseMemory() {
+        if (memory != null && mStream === memory) {
+            mStream = ByteArrayInputStream(ByteArray(0))
+        }
+        memory = null
     }
 
     /** Generates a unique blob name for upload. */

@@ -197,4 +197,40 @@ class ManagedStreamingRetryTest {
         assertEquals(1, engine.bodySizes.size, "${engine.bodySizes}")
         coVerify(exactly = 0) { uploader.uploadAsync(any()) }
     }
+
+    @Test
+    fun `an unflagged 5xx is neither resent nor queued`(@TempDir dir: Path) {
+        val engine = FakeEngine(HttpStatusCode.BadGateway)
+        val uploader = mockk<IUploader>()
+        assertThrows<IngestOutcomeUnknownException> {
+            runBlocking {
+                client(engine, uploader, oneRetryPolicy())
+                    .ingestAsync("db", "tbl", csvFile(dir), null)
+            }
+        }
+        assertEquals(1, engine.bodySizes.size, "${engine.bodySizes}")
+        coVerify(exactly = 0) { uploader.uploadAsync(any()) }
+    }
+
+    @Test
+    fun `the data kept in memory is released after ingestion`(
+        @TempDir dir: Path,
+    ) {
+        val source = csvFile(dir)
+        runBlocking {
+            client(FakeEngine(HttpStatusCode.OK), mockk(), oneRetryPolicy())
+                .ingestAsync("db", "tbl", source, null)
+        }
+        assertEquals(0, source.data().apply { reset() }.available())
+    }
+
+    @Test
+    fun `releasing memory keeps a source that was not read into memory`(
+        @TempDir dir: Path,
+    ) {
+        csvFile(dir).use { source ->
+            source.releaseMemory()
+            assertEquals(1000, source.data().readBytes().size)
+        }
+    }
 }

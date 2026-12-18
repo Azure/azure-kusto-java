@@ -288,8 +288,12 @@ internal constructor(
         // Streaming reads the whole stream. Keep the data in memory (it is
         // small enough to stream), so a retry and the fallback to queued
         // ingestion send all of it, not what is left.
-        withContext(Dispatchers.IO) { source.readIntoMemory() }
-        return invokeStreamingIngestionAsync(source, database, table, props)
+        try {
+            withContext(Dispatchers.IO) { source.readIntoMemory() }
+            return invokeStreamingIngestionAsync(source, database, table, props)
+        } finally {
+            source.releaseMemory()
+        }
     }
 
     private fun shouldUseQueuedIngestBySize(size: Long): Boolean {
