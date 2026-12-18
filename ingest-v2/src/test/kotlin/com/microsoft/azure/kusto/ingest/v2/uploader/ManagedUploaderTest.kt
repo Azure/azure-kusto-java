@@ -318,66 +318,89 @@ class ManagedUploaderTest {
 
     // ===== Upload retries =====
 
-    @ParameterizedTest(name = "compression={0}, singleInterval={1}")
-    @CsvSource("GZIP,false", "GZIP,true", "NONE,false")
-    fun upload_notRetriedAfterStreamWasRead(
-        compression: CompressionType,
-        singleInterval: Boolean,
-    ): Unit = runBlocking {
-        // The first upload fails after the data was sent; a retry with the
-        // same stream would upload only what is left (here: nothing).
+    /** Fake blob endpoint: answers [statuses] in order, records body sizes. */
+    private fun <T> withBlobServer(
+        vararg statuses: Int,
+        block: suspend (path: String, bodySizes: List<Int>) -> T,
+    ): T = runBlocking {
         val bodySizes = mutableListOf<Int>()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/") { exchange ->
             bodySizes.add(exchange.requestBody.readAllBytes().size)
             exchange.responseHeaders.add("ETag", "\"x\"")
-            exchange.sendResponseHeaders(
-                if (bodySizes.size == 1) 409 else 201,
-                -1,
-            )
+            exchange.sendResponseHeaders(statuses[bodySizes.size - 1], -1)
             exchange.close()
         }
         server.start()
         try {
-            val container =
-                ContainerInfo(
-                    path =
-                    "http://127.0.0.1:${server.address.port}/account/container?sv=x",
-                )
-            val uploader =
-                ManagedUploaderBuilder.create()
-                    .withConfigurationCache(
-                        buildCache(
-                            listOf(container),
-                            null,
-                            "Storage",
-                        ),
-                    )
-                    .withRetryPolicy(
-                        if (singleInterval) {
-                            CustomRetryPolicy(
-                                arrayOf(Duration.ZERO),
-                            )
-                        } else {
-                            SimpleRetryPolicy(Duration.ZERO, 3)
-                        },
-                    )
-                    .build()
-            val source =
-                StreamSource(
-                    ByteArrayInputStream(
-                        ByteArray(1000) { 'a'.code.toByte() },
-                    ),
-                    Format.csv,
-                    compression,
-                )
-
-            assertThrows<IngestException> { uploader.uploadAsync(source) }
-            assertEquals(1, bodySizes.size, "uploads: $bodySizes")
+            block(
+                "http://127.0.0.1:${server.address.port}/account/container?sv=x",
+                bodySizes,
+            )
         } finally {
             server.stop(0)
         }
     }
+
+    private fun uploader(
+        containers: List<ContainerInfo>,
+        singleInterval: Boolean = false,
+    ) =
+        ManagedUploaderBuilder.create()
+            .withConfigurationCache(
+                buildCache(containers, null, "Storage"),
+            )
+            .withRetryPolicy(
+                if (singleInterval) {
+                    CustomRetryPolicy(arrayOf(Duration.ZERO))
+                } else {
+                    SimpleRetryPolicy(Duration.ZERO, 3)
+                },
+            )
+            .build()
+
+    private fun csvSource(compression: CompressionType) =
+        StreamSource(
+            ByteArrayInputStream(ByteArray(1000) { 'a'.code.toByte() }),
+            Format.csv,
+            compression,
+        )
+
+    @ParameterizedTest(name = "compression={0}, singleInterval={1}")
+    @CsvSource("GZIP,false", "GZIP,true", "NONE,false")
+    fun upload_notRetriedAfterStreamWasRead(
+        compression: CompressionType,
+        singleInterval: Boolean,
+    ) =
+        // The first upload fails after the data was sent; a retry with the
+        // same stream would upload only what is left (here: nothing).
+        withBlobServer(409, 201) { path, bodySizes ->
+            val uploader =
+                uploader(
+                    listOf(ContainerInfo(path = path)),
+                    singleInterval,
+                )
+            assertThrows<IngestException> {
+                uploader.uploadAsync(csvSource(compression))
+            }
+            assertEquals(1, bodySizes.size, "uploads: $bodySizes")
+        }
+
+    @Test
+    fun upload_retriedWhenFailedAttemptReadNothing() =
+        // The first container's URL is malformed, so that attempt fails
+        // before it reads the stream; the retry uploads all of it.
+        withBlobServer(201) { path, bodySizes ->
+            val uploader =
+                uploader(
+                    listOf(
+                        ContainerInfo(path = "not a url?sv=x"),
+                        ContainerInfo(path = path),
+                    ),
+                )
+            uploader.uploadAsync(csvSource(CompressionType.GZIP))
+            assertEquals(listOf(1000), bodySizes)
+        }
 
     @Test
     fun attemptStream_retiresOnlyWhenUntouched() {

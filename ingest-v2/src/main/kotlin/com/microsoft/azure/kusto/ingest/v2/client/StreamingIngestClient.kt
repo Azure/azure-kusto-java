@@ -4,7 +4,9 @@ package com.microsoft.azure.kusto.ingest.v2.client
 
 import com.microsoft.azure.kusto.ingest.v2.KustoBaseApiClient
 import com.microsoft.azure.kusto.ingest.v2.STREAMING_MAX_REQ_BODY_SIZE
+import com.microsoft.azure.kusto.ingest.v2.TokenFailureMarker
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
+import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestOutcomeUnknownException
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestRequestException
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestServiceException
 import com.microsoft.azure.kusto.ingest.v2.common.models.ExtendedIngestResponse
@@ -13,6 +15,7 @@ import com.microsoft.azure.kusto.ingest.v2.common.models.IngestRequestProperties
 import com.microsoft.azure.kusto.ingest.v2.common.models.withFormatFromSource
 import com.microsoft.azure.kusto.ingest.v2.common.utils.IngestionUtils
 import com.microsoft.azure.kusto.ingest.v2.common.utils.SasRedactor
+import com.microsoft.azure.kusto.ingest.v2.common.utils.causeChain
 import com.microsoft.azure.kusto.ingest.v2.infrastructure.HttpResponse
 import com.microsoft.azure.kusto.ingest.v2.models.Format
 import com.microsoft.azure.kusto.ingest.v2.models.IngestRequestProperties
@@ -31,6 +34,7 @@ import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.future.future
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -39,6 +43,7 @@ import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.slf4j.LoggerFactory
+import java.io.IOException
 import java.net.ConnectException
 import java.net.URI
 import java.util.UUID
@@ -312,31 +317,35 @@ internal constructor(private val apiClient: KustoBaseApiClient) : IngestClient {
             )
         }
 
+        val tokenFailure = TokenFailureMarker()
         try {
             val response =
-                this.apiClient.api.postStreamingIngest(
-                    database = database,
-                    table = table,
-                    streamFormat =
-                    ingestProperties?.format ?: Format.csv,
-                    body = bodyContent,
-                    mappingName =
-                    ingestProperties?.ingestionMappingReference,
-                    sourceKind = sourceKind,
-                    host = host,
-                    acceptEncoding = null,
-                    connection = "Keep-Alive",
-                    contentEncoding =
-                    if (
-                        compressionType ==
-                        CompressionType.GZIP
-                    ) {
-                        "gzip"
-                    } else {
-                        null
-                    },
-                    contentType = contentType,
-                )
+                withContext(tokenFailure) {
+                    apiClient.api.postStreamingIngest(
+                        database = database,
+                        table = table,
+                        streamFormat =
+                        ingestProperties?.format ?: Format.csv,
+                        body = bodyContent,
+                        mappingName =
+                        ingestProperties
+                            ?.ingestionMappingReference,
+                        sourceKind = sourceKind,
+                        host = host,
+                        acceptEncoding = null,
+                        connection = "Keep-Alive",
+                        contentEncoding =
+                        if (
+                            compressionType ==
+                            CompressionType.GZIP
+                        ) {
+                            "gzip"
+                        } else {
+                            null
+                        },
+                        contentType = contentType,
+                    )
+                }
             return handleIngestResponse(
                 response = response,
                 database = database,
@@ -359,6 +368,23 @@ internal constructor(private val apiClient: KustoBaseApiClient) : IngestClient {
                 SasRedactor.redactThrowable(e),
             )
             if (e is IngestException) throw e
+            // As for queued submits: an I/O error after the connection was
+            // opened (not while getting a token) may come after the service
+            // accepted the data, so resending could ingest it twice.
+            val tokenFailed = causeChain(e).any { it === tokenFailure.error }
+            if (
+                !tokenFailed &&
+                !isConnectionNotEstablished(e) &&
+                causeChain(e).any { it is IOException }
+            ) {
+                throw IngestOutcomeUnknownException(
+                    message =
+                    "Streaming ingestion to $database.$table failed after the request may have " +
+                        "reached the service (${e.javaClass.simpleName}); the ingestion outcome is " +
+                        "unknown and resending may ingest the data twice.",
+                    cause = e,
+                )
+            }
             throw IngestException(
                 message =
                 "Error submitting streaming ingest request to ${this.apiClient.engineUrl}",

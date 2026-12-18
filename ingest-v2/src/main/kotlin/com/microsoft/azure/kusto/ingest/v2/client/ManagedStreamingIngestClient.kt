@@ -16,12 +16,15 @@ import com.microsoft.azure.kusto.ingest.v2.common.models.IngestRequestProperties
 import com.microsoft.azure.kusto.ingest.v2.common.models.withFormatFromSource
 import com.microsoft.azure.kusto.ingest.v2.common.runWithRetry
 import com.microsoft.azure.kusto.ingest.v2.common.utils.SasRedactor
+import com.microsoft.azure.kusto.ingest.v2.common.utils.causeChain
+import com.microsoft.azure.kusto.ingest.v2.common.utils.isOutcomeUnknown
 import com.microsoft.azure.kusto.ingest.v2.models.IngestRequestProperties
 import com.microsoft.azure.kusto.ingest.v2.models.Status
 import com.microsoft.azure.kusto.ingest.v2.models.StatusResponse
 import com.microsoft.azure.kusto.ingest.v2.source.BlobSource
 import com.microsoft.azure.kusto.ingest.v2.source.IngestionSource
 import com.microsoft.azure.kusto.ingest.v2.source.LocalSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.future.future
@@ -282,6 +285,10 @@ internal constructor(
         ) {
             return invokeQueuedIngestionAsync(database, table, source, props)
         }
+        // Streaming reads the whole stream. Keep the data in memory (it is
+        // small enough to stream), so a retry and the fallback to queued
+        // ingestion send all of it, not what is left.
+        withContext(Dispatchers.IO) { source.readIntoMemory() }
         return invokeStreamingIngestionAsync(source, database, table, props)
     }
 
@@ -308,38 +315,29 @@ internal constructor(
         table: String,
         props: IngestRequestProperties?,
     ): ExtendedIngestResponse {
-        var startTime: Long
         var currentAttempt = 1u
         var lastException: Exception? = null
+        var requestDuration = Duration.ZERO
         val result =
             managedStreamingPolicy.retryPolicy.runWithRetry(
                 action = { attempt: UInt ->
-                    startTime =
+                    val startTime =
                         Instant.now(Clock.systemUTC())
                             .toEpochMilli()
                     currentAttempt = attempt
-                    val result =
-                        streamingIngestClient.ingestAsync(
-                            database,
-                            table,
-                            source,
-                            props,
-                        )
-                    val requestDuration =
-                        Duration.ofMillis(
-                            Instant.now(Clock.systemUTC())
-                                .toEpochMilli() - startTime,
-                        )
-                    managedStreamingPolicy.streamingSuccessCallback(
-                        source,
-                        database,
-                        table,
-                        props,
-                        ManagedStreamingRequestSuccessDetails(
-                            requestDuration,
-                        ),
-                    )
-                    result
+                    streamingIngestClient
+                        .ingestAsync(database, table, source, props)
+                        .also {
+                            requestDuration =
+                                Duration.ofMillis(
+                                    Instant.now(
+                                        Clock
+                                            .systemUTC(),
+                                    )
+                                        .toEpochMilli() -
+                                        startTime,
+                                )
+                        }
                 },
                 onRetry = { retryNumber: UInt, ex: Exception, _: Boolean,
                     ->
@@ -369,6 +367,24 @@ internal constructor(
             )
 
         if (result != null) {
+            // Outside the retry: the data was accepted, so a failing callback
+            // must not send it again.
+            try {
+                managedStreamingPolicy.streamingSuccessCallback(
+                    source,
+                    database,
+                    table,
+                    props,
+                    ManagedStreamingRequestSuccessDetails(requestDuration),
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.warn(
+                    "streamingSuccessCallback failed; the data was ingested",
+                    SasRedactor.redactThrowable(e),
+                )
+            }
             return result
         }
         // Streaming failed, fall back to queued ingestion
@@ -377,6 +393,7 @@ internal constructor(
             currentAttempt,
             lastException?.message?.let { SasRedactor.redact(it) },
         )
+        resetLocalSourceIfPossible(source)
         return invokeQueuedIngestionAsync(database, table, source, props)
     }
 
@@ -412,6 +429,20 @@ internal constructor(
         val ingestEx = ex as? IngestException
         if (ingestEx == null) {
             reportUnknownException(source, database, table, props, ex)
+            return RetryDecision.Throw
+        }
+        // The data may already be ingested: neither resend nor fall back.
+        // (The fallback rules below match words such as "schema" in the
+        // message, which can come from the table name.)
+        if (
+            causeChain(ex, withSuppressed = true).any {
+                it.isOutcomeUnknown()
+            }
+        ) {
+            logger.error(
+                "Streaming ingestion outcome is unknown; not retrying or falling back to queued: {}",
+                SasRedactor.redact(ex.message),
+            )
             return RetryDecision.Throw
         }
 
