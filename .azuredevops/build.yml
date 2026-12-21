@@ -24,6 +24,8 @@ jobs:
           javaVersion: '17'
         Java21:
           javaVersion: '21'
+        Java25:
+          javaVersion: '25'
     variables:
       # Configure DM_CONNECTION_STRING, ENGINE_CONNECTION_STRING and TEST_DATABASE
       # and authorize this pipeline to use the group and service connection.
