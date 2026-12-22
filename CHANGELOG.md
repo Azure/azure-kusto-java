@@ -7,8 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- data: a cluster URL whose hostname `java.net.URI` cannot parse (for example one containing `_`) is now rejected before any request is sent. `KustoTrustedEndpoints.validateTrustedEndpoint` throws `KustoClientInvalidConnectionStringException` for such a URI, even when `enableWellKnownKustoEndpointsValidation` is `false`.
-- ingest-v2: building a client for an endpoint whose hostname cannot be parsed now throws `KustoClientInvalidConnectionStringException`, and `KustoTrustedEndpoints.validateTrustedEndpoint` rejects such a URI even when validation is disabled.
+- data: endpoint trust checks now use the same host parsed by `java.net.URL`, which supports local underscore hostnames such as `kusto_emulator` and does not treat a trusted-looking path suffix as the hostname. Endpoints with user info (`user@host`) or malformed numeric hosts are rejected. `ClientImpl` rejects endpoints with no unambiguous request host before fetching metadata.
+- ingest-v2: endpoint trust checks now use the host parsed by Ktor, including local underscore hostnames when validation is disabled or the host is explicitly trusted. Endpoints with user info or malformed numeric hosts are rejected. `skipSecurityChecks()` skips trust policy, not hostname validation.
 
 ## [8.0.4] - 2026-12-18
 

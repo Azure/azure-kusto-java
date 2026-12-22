@@ -7,6 +7,7 @@ import com.azure.core.credential.TokenCredential
 import com.azure.core.credential.TokenRequestContext
 import com.microsoft.azure.kusto.ingest.v2.apis.DefaultApi
 import com.microsoft.azure.kusto.ingest.v2.auth.endpoints.KustoTrustedEndpoints
+import com.microsoft.azure.kusto.ingest.v2.auth.endpoints.MatchRule
 import com.microsoft.azure.kusto.ingest.v2.builders.QueuedIngestClientBuilder
 import com.microsoft.azure.kusto.ingest.v2.builders.StreamingIngestClientBuilder
 import com.microsoft.azure.kusto.ingest.v2.common.models.ClientDetails
@@ -160,6 +161,61 @@ class TrustedEndpointValidationTest {
     }
 
     @Test
+    fun `skip security checks accepts an untrusted underscore hostname`() {
+        val endpoint = "https://unknown_x.example.com/a.kusto.windows.net"
+        assertTrue(java.net.URI(endpoint).host == null)
+        assertDoesNotThrow {
+            StreamingIngestClientBuilder.create(endpoint)
+                .withAuthentication(mockTokenCredential)
+                .skipSecurityChecks()
+                .build()
+        }
+    }
+
+    @Test
+    fun `skip security checks still rejects an endpoint without a host`() {
+        assertThrows<KustoClientInvalidConnectionStringException> {
+            StreamingIngestClientBuilder.create("https:///a.kusto.windows.net")
+                .withAuthentication(mockTokenCredential)
+                .skipSecurityChecks()
+                .build()
+        }
+    }
+
+    @Test
+    fun `user info is rejected even before a trusted host or with skip security checks`() {
+        listOf(
+            "https://attacker_x.invalid@a_b.kusto.windows.net/",
+            "https://user@mycluster.kusto.windows.net",
+        )
+            .forEach { endpoint ->
+                assertThrows<KustoClientInvalidConnectionStringException>(
+                    endpoint,
+                ) {
+                    KustoTrustedEndpoints.validateTrustedEndpoint(endpoint)
+                }
+                assertThrows<KustoClientInvalidConnectionStringException>(
+                    endpoint,
+                ) {
+                    KustoTrustedEndpoints.validateEndpoint(
+                        endpoint,
+                        skipSecurityChecks = true,
+                    )
+                }
+            }
+    }
+
+    @Test
+    fun `malformed numeric host is rejected when trust validation is disabled`() {
+        KustoTrustedEndpoints.enableWellKnownKustoEndpointsValidation = false
+        assertThrows<KustoClientInvalidConnectionStringException> {
+            KustoTrustedEndpoints.validateTrustedEndpoint(
+                "https://376.568.1564.1564",
+            )
+        }
+    }
+
+    @Test
     @DisplayName(
         "QueuedIngestClient: Untrusted endpoint works with skipSecurityChecks",
     )
@@ -209,6 +265,28 @@ class TrustedEndpointValidationTest {
         KustoTrustedEndpoints.enableWellKnownKustoEndpointsValidation = false
         assertThrows<KustoClientInvalidConnectionStringException> {
             KustoTrustedEndpoints.validateTrustedEndpoint("/relative-endpoint")
+        }
+        assertDoesNotThrow {
+            KustoTrustedEndpoints.validateTrustedEndpoint(
+                "http://kusto_emulator:8080",
+            )
+        }
+    }
+
+    @Test
+    fun `underscore host can be explicitly trusted`() {
+        KustoTrustedEndpoints.addTrustedHosts(
+            listOf(MatchRule("kusto_emulator", exact = true)),
+            replace = true,
+        )
+        try {
+            assertDoesNotThrow {
+                KustoTrustedEndpoints.validateTrustedEndpoint(
+                    "http://kusto_emulator:8080",
+                )
+            }
+        } finally {
+            KustoTrustedEndpoints.addTrustedHosts(null, replace = true)
         }
     }
 

@@ -3,6 +3,7 @@
 package com.microsoft.azure.kusto.ingest.v2.auth.endpoints
 
 import com.microsoft.azure.kusto.ingest.v2.exceptions.KustoClientInvalidConnectionStringException
+import io.ktor.http.Url
 import org.slf4j.LoggerFactory
 import java.net.URI
 import java.net.URISyntaxException
@@ -117,7 +118,8 @@ object KustoTrustedEndpoints {
         loginEndpoint: String = DEFAULT_PUBLIC_LOGIN_ENDPOINT,
     ) {
         try {
-            validateTrustedEndpoint(URI(uri), loginEndpoint)
+            val host = requireHost(URI(uri))
+            validateHostnameIsTrusted(host, loginEndpoint)
         } catch (ex: URISyntaxException) {
             throw KustoClientInvalidConnectionStringException(
                 uri,
@@ -136,12 +138,89 @@ object KustoTrustedEndpoints {
      *   trusted
      */
     fun validateTrustedEndpoint(uri: URI, loginEndpoint: String) {
-        val host =
-            uri.host
-                ?: throw KustoClientInvalidConnectionStringException(
-                    "Kusto endpoint URI must contain a valid hostname.",
-                )
+        val host = requireHost(uri)
         validateHostnameIsTrusted(host, loginEndpoint)
+    }
+
+    /**
+     * Validates that the request parser can identify one host, even when trust
+     * checks are skipped.
+     */
+    fun validateEndpoint(uri: String, skipSecurityChecks: Boolean) {
+        try {
+            val parsedUri = URI(uri)
+            val host = requireHost(parsedUri)
+            if (!skipSecurityChecks) {
+                validateHostnameIsTrusted(host, DEFAULT_PUBLIC_LOGIN_ENDPOINT)
+            }
+        } catch (ex: URISyntaxException) {
+            throw KustoClientInvalidConnectionStringException(
+                uri,
+                ex.message ?: "Invalid URI",
+                ex,
+            )
+        }
+    }
+
+    private fun requireHost(uri: URI): String {
+        // HTTP clients disagree on authorities with user info, so the
+        // validated host might not be the one contacted.
+        if (
+            !uri.isAbsolute ||
+            uri.rawAuthority.isNullOrBlank() ||
+            uri.rawAuthority.contains('@')
+        ) {
+            throw KustoClientInvalidConnectionStringException(
+                "Kusto endpoint URI must contain a valid, unambiguous hostname.",
+            )
+        }
+        val uriHost = uri.host
+        val requestHost =
+            try {
+                Url(uri.toString()).host
+            } catch (ex: IllegalArgumentException) {
+                throw KustoClientInvalidConnectionStringException(
+                    uri.toString(),
+                    ex.message ?: "Invalid endpoint URI",
+                    ex,
+                )
+            } catch (ex: IllegalStateException) {
+                throw KustoClientInvalidConnectionStringException(
+                    uri.toString(),
+                    ex.message ?: "Invalid endpoint URI",
+                    ex,
+                )
+            }
+
+        if (
+            requestHost.isBlank() ||
+            (
+                uriHost != null &&
+                    !uriHost.equals(
+                        requestHost,
+                        ignoreCase = true,
+                    )
+                ) ||
+            isMalformedNumericAddress(requestHost)
+        ) {
+            throw KustoClientInvalidConnectionStringException(
+                "Kusto endpoint URI must contain a valid, unambiguous hostname.",
+            )
+        }
+        return requestHost
+    }
+
+    private fun isMalformedNumericAddress(host: String): Boolean {
+        if (!host.matches(Regex("[0-9.]+"))) {
+            return false
+        }
+
+        val octets = host.split(".")
+        return octets.size != 4 ||
+            octets.any {
+                val value = it.toIntOrNull()
+                it.isEmpty() || value == null || value !in 0..255
+            }
     }
 
     /**

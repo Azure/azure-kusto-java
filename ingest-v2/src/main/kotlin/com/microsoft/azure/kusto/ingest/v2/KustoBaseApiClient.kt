@@ -61,12 +61,12 @@ open class KustoBaseApiClient(
     private val logger = LoggerFactory.getLogger(KustoBaseApiClient::class.java)
 
     init {
-        // Validate endpoint is trusted unless security checks are skipped
+        // Always validate the request host. Skip only the trust policy.
         // Note: dmUrl might be empty/null in some test scenarios (e.g., mocked clients)
         // The null check is required for Java interop - Java callers can pass null despite Kotlin's
         // non-null type
-        if (!skipSecurityChecks && dmUrl != null && dmUrl.isNotBlank()) {
-            KustoTrustedEndpoints.validateTrustedEndpoint(dmUrl)
+        if (dmUrl != null && dmUrl.isNotBlank()) {
+            KustoTrustedEndpoints.validateEndpoint(dmUrl, skipSecurityChecks)
         }
     }
 

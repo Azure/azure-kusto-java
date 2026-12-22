@@ -77,8 +77,8 @@ public class EndpointHostValidationTest {
     }
 
     @Test
-    @DisplayName("Unparsable host with a trusted suffix in the path is rejected before any request is sent")
-    void untrustedUnparsableHost_noRequestsSent() throws URISyntaxException {
+    @DisplayName("Untrusted host with a trusted suffix in the path receives no authorized request")
+    void untrustedUnparsableHost_noAuthorizedRequestSent() throws URISyntaxException {
         // '_' makes java.net.URI#getHost() return null
         String untrustedHost = "unknown_" + UUID.randomUUID().toString().replace("-", "") + ".example.com";
         String clusterUrl = "https://" + untrustedHost + "/a.kusto.windows.net";
@@ -90,7 +90,20 @@ public class EndpointHostValidationTest {
         Assertions.assertTrue(hasCause(ex, KustoClientInvalidConnectionStringException.class),
                 "query should fail with KustoClientInvalidConnectionStringException, got: " + ex);
         assertNoTokenSentTo(untrustedHost, server);
-        Assertions.assertTrue(server.requests.isEmpty(), "malformed endpoint must not cause any request, got: " + server.requests.size());
+        Assertions.assertTrue(server.requests.stream().noneMatch(r -> r.method == HttpMethod.POST),
+                "untrusted host must not receive a query request");
+    }
+
+    @Test
+    @DisplayName("User info before a trusted underscore host is rejected before any request is sent")
+    void userInfoBeforeTrustedHost_noRequestsSent() throws URISyntaxException {
+        RecordingHttpClient server = new RecordingHttpClient();
+
+        Exception ex = runQuery("https://attacker_x.invalid@a_b.kusto.windows.net/", server);
+
+        Assertions.assertTrue(hasCause(ex, KustoClientInvalidConnectionStringException.class),
+                "query should fail with KustoClientInvalidConnectionStringException, got: " + ex);
+        Assertions.assertTrue(server.requests.isEmpty(), "no request may be sent, got: " + server.requests.size());
     }
 
     private static boolean hasCause(Throwable t, Class<? extends Throwable> type) {

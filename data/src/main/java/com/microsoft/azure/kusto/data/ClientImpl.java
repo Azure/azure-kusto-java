@@ -5,7 +5,6 @@ package com.microsoft.azure.kusto.data;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -229,11 +228,9 @@ class ClientImpl extends BaseClient {
         return Mono.defer(() -> {
             // Reject before fetching metadata so that no request at all reaches a host we cannot validate
             try {
-                if (new URI(clusterUrl).getHost() == null) {
-                    return Mono.error(new KustoClientInvalidConnectionStringException("Kusto endpoint URI must contain a valid hostname."));
-                }
-            } catch (URISyntaxException e) {
-                return Mono.error(new KustoClientInvalidConnectionStringException(clusterUrl, e.getMessage(), e));
+                KustoTrustedEndpoints.validateEndpointHost(clusterUrl);
+            } catch (KustoClientInvalidConnectionStringException e) {
+                return Mono.error(e);
             }
 
             return CloudInfo.retrieveCloudInfoForClusterAsync(clusterUrl, this.httpClient)

@@ -2,6 +2,7 @@ package com.microsoft.azure.kusto.data.auth.endpoints;
 
 import java.lang.invoke.MethodHandles;
 import java.net.URI;
+import java.net.MalformedURLException;
 import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.List;
@@ -84,6 +85,20 @@ public class KustoTrustedEndpoints {
     }
 
     /**
+     * Validate that the endpoint has an unambiguous host before sending a request.
+     *
+     * @param uri Kusto endpoint URI
+     * @throws KustoClientInvalidConnectionStringException - Endpoint has no valid host
+     */
+    public static void validateEndpointHost(String uri) throws KustoClientInvalidConnectionStringException {
+        try {
+            requireHost(new URI(uri));
+        } catch (URISyntaxException ex) {
+            throw new KustoClientInvalidConnectionStringException(uri, ex.getMessage(), ex);
+        }
+    }
+
+    /**
      * Is the endpoint uri trusted?
      *
      * @param uri           The endpoint to inspect.
@@ -96,11 +111,83 @@ public class KustoTrustedEndpoints {
 
     private static String requireHost(URI uri) {
         Ensure.argIsNotNull(uri, "uri");
-        String host = uri.getHost();
-        if (host == null) {
-            throw new KustoClientInvalidConnectionStringException("Kusto endpoint URI must contain a valid hostname.");
+        // HTTP clients disagree on authorities with user info, so the validated host might not be the one contacted.
+        String rawAuthority = uri.getRawAuthority();
+        if (!uri.isAbsolute() || (rawAuthority != null && rawAuthority.contains("@"))) {
+            throw new KustoClientInvalidConnectionStringException("Kusto endpoint URI must contain a valid, unambiguous hostname.");
         }
-        return host;
+        String uriHost = uri.getHost();
+        String requestHost;
+        try {
+            // Match java.net.URL, which Azure Core uses to interpret the request authority.
+            requestHost = uri.toURL().getHost();
+        } catch (MalformedURLException ex) {
+            throw new KustoClientInvalidConnectionStringException(uri.toString(), "Kusto endpoint URI must contain a valid hostname.", ex);
+        }
+
+        if (uriHost == null) {
+            String authorityHost = getUnderscoreHost(uri);
+            if (authorityHost == null || !authorityHost.equalsIgnoreCase(requestHost)) {
+                throw new KustoClientInvalidConnectionStringException("Kusto endpoint URI must contain a valid, unambiguous hostname.");
+            }
+            requestHost = authorityHost;
+        } else if (requestHost == null || !uriHost.equalsIgnoreCase(requestHost)) {
+            throw new KustoClientInvalidConnectionStringException("Kusto endpoint URI must contain a valid, unambiguous hostname.");
+        }
+
+        if (requestHost == null || requestHost.isEmpty() || isMalformedNumericAddress(requestHost)) {
+            throw new KustoClientInvalidConnectionStringException("Kusto endpoint URI must contain a valid, unambiguous hostname.");
+        }
+        return requestHost;
+    }
+
+    private static String getUnderscoreHost(URI uri) {
+        String authority = uri.getRawAuthority();
+        if (authority == null) {
+            return null;
+        }
+
+        int userInfoEnd = authority.lastIndexOf('@');
+        String hostPort = userInfoEnd >= 0 ? authority.substring(userInfoEnd + 1) : authority;
+        int colon = hostPort.lastIndexOf(':');
+        if (colon >= 0) {
+            if (colon != hostPort.indexOf(':') || !hostPort.substring(colon + 1).matches("[0-9]+")) {
+                return null;
+            }
+            hostPort = hostPort.substring(0, colon);
+        }
+
+        if (!hostPort.contains("_") || !hostPort.matches("[A-Za-z0-9_.-]+")) {
+            return null;
+        }
+
+        for (String label : hostPort.split("\\.", -1)) {
+            if (label.isEmpty() || label.length() > 63 || label.startsWith("-") || label.endsWith("-")) {
+                return null;
+            }
+        }
+        return hostPort;
+    }
+
+    private static boolean isMalformedNumericAddress(String host) {
+        if (!host.matches("[0-9.]+")) {
+            return false;
+        }
+
+        String[] octets = host.split("\\.", -1);
+        if (octets.length != 4) {
+            return true;
+        }
+        for (String octet : octets) {
+            try {
+                if (octet.isEmpty() || Integer.parseInt(octet) > 255) {
+                    return true;
+                }
+            } catch (NumberFormatException ex) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
