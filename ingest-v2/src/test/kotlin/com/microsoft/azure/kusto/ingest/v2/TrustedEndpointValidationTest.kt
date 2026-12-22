@@ -183,6 +183,18 @@ class TrustedEndpointValidationTest {
     }
 
     @Test
+    fun `configuration client validates constructor endpoint despite overridden properties`() {
+        assertThrows<KustoClientInvalidConnectionStringException> {
+            ConfigurationClient(
+                "https:///a.kusto.windows.net",
+                mockTokenCredential,
+                true,
+                ClientDetails.createDefault(),
+            )
+        }
+    }
+
+    @Test
     fun `user info is rejected even before a trusted host or with skip security checks`() {
         listOf(
             "https://attacker_x.invalid@a_b.kusto.windows.net/",

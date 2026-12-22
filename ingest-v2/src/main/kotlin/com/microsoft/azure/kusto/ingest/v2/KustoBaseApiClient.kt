@@ -50,23 +50,29 @@ private suspend fun <T> markingTokenFailure(block: suspend () -> T): T =
     }
 
 open class KustoBaseApiClient(
-    open val dmUrl: String,
+    dmUrl: String,
     open val tokenCredential: TokenCredential,
-    open val skipSecurityChecks: Boolean = false,
+    skipSecurityChecks: Boolean = false,
     open val clientDetails: ClientDetails,
     open val clientRequestIdPrefix: String = "KIC.execute",
     open val s2sTokenProvider: (suspend () -> S2SToken)? = null,
     open val s2sFabricPrivateLinkAccessContext: String? = null,
 ) {
+    private val endpointUrlForValidation = dmUrl
+    private val skipSecurityChecksForValidation = skipSecurityChecks
+
+    open val dmUrl: String = dmUrl
+    open val skipSecurityChecks: Boolean = skipSecurityChecks
+
     private val logger = LoggerFactory.getLogger(KustoBaseApiClient::class.java)
 
     init {
         // Always validate the request host. Skip only the trust policy.
-        // Note: dmUrl might be empty/null in some test scenarios (e.g., mocked clients)
-        // The null check is required for Java interop - Java callers can pass null despite Kotlin's
-        // non-null type
-        if (dmUrl != null && dmUrl.isNotBlank()) {
-            KustoTrustedEndpoints.validateEndpoint(dmUrl, skipSecurityChecks)
+        if (endpointUrlForValidation.isNotBlank()) {
+            KustoTrustedEndpoints.validateEndpoint(
+                endpointUrlForValidation,
+                skipSecurityChecksForValidation,
+            )
         }
     }
 
