@@ -10,6 +10,7 @@ import com.azure.core.http.HttpRequest;
 import com.azure.core.http.HttpResponse;
 import com.microsoft.azure.kusto.data.auth.ConnectionStringBuilder;
 import com.microsoft.azure.kusto.data.auth.endpoints.KustoTrustedEndpoints;
+import com.microsoft.azure.kusto.data.exceptions.KustoClientInvalidConnectionStringException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -84,10 +85,21 @@ public class EndpointHostValidationTest {
         Assertions.assertNull(new URI(clusterUrl).getHost(), "precondition: host must be unparsable");
         RecordingHttpClient server = new RecordingHttpClient();
 
-        Assertions.assertThrows(URISyntaxException.class, () -> runQuery(clusterUrl, server));
+        Exception ex = runQuery(clusterUrl, server);
 
+        Assertions.assertTrue(hasCause(ex, KustoClientInvalidConnectionStringException.class),
+                "query should fail with KustoClientInvalidConnectionStringException, got: " + ex);
         assertNoTokenSentTo(untrustedHost, server);
         Assertions.assertTrue(server.requests.isEmpty(), "malformed endpoint must not cause any request, got: " + server.requests.size());
+    }
+
+    private static boolean hasCause(Throwable t, Class<? extends Throwable> type) {
+        for (Throwable c = t; c != null; c = c.getCause()) {
+            if (type.isInstance(c)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static Exception runQuery(String clusterUrl, HttpClient server) throws URISyntaxException {

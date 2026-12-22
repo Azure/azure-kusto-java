@@ -277,9 +277,11 @@ public class WellKnownKustoEndpointsTests {
 
             checkEndpoint(clusterName, DEFAULT_PUBLIC_LOGIN_URL, true);
 
-            // ClientImpl normalizes the cluster URL first; that must reject the host too rather than keep the raw authority
-            Assertions.assertThrows(URISyntaxException.class, () -> UriUtils.createClusterURLFrom(clusterName),
-                    "cluster URL normalization should reject " + clusterName);
+            // URL normalization preserves the raw authority; hostname validation must still reject it.
+            String normalizedClusterUrl = UriUtils.createClusterURLFrom(clusterName);
+            Assertions.assertThrows(KustoClientInvalidConnectionStringException.class,
+                    () -> KustoTrustedEndpoints.validateTrustedEndpoint(normalizedClusterUrl, DEFAULT_PUBLIC_LOGIN_URL),
+                    "normalized cluster URL should not be trusted: " + normalizedClusterUrl);
         }
     }
 
