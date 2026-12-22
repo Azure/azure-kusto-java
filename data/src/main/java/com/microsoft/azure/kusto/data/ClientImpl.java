@@ -5,6 +5,7 @@ package com.microsoft.azure.kusto.data;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -66,7 +67,13 @@ class ClientImpl extends BaseClient {
 
     public ClientImpl(ConnectionStringBuilder csb, HttpClient httpClient) throws URISyntaxException {
         super(httpClient);
-        String clusterURL = UriUtils.createClusterURLFrom(csb.getClusterUrl());
+        URI originalClusterUri = new URI(csb.getClusterUrl());
+        String rawAuthority = originalClusterUri.getRawAuthority();
+        // Normalization can discard user info, so check the original authority first.
+        if (rawAuthority != null && rawAuthority.contains("@")) {
+            throw new KustoClientInvalidConnectionStringException("Kusto endpoint URI must not contain user info.");
+        }
+        String clusterURL = UriUtils.createClusterURLFrom(originalClusterUri);
         csb.setClusterUrl(clusterURL);
         clusterUrl = csb.getClusterUrl();
         aadAuthenticationHelper = clusterUrl.toLowerCase().startsWith(CloudInfo.LOCALHOST) ? null : TokenProviderFactory.createTokenProvider(csb, httpClient);

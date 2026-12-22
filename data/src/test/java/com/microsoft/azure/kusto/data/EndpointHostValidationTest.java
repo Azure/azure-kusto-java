@@ -16,6 +16,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -94,15 +96,15 @@ public class EndpointHostValidationTest {
                 "untrusted host must not receive a query request");
     }
 
-    @Test
-    @DisplayName("User info before a trusted underscore host is rejected before any request is sent")
-    void userInfoBeforeTrustedHost_noRequestsSent() throws URISyntaxException {
+    @ParameterizedTest
+    @ValueSource(strings = {"https://user@mycluster.kusto.windows.net", "https://user@a_b.kusto.windows.net"})
+    @DisplayName("User info is rejected before cluster URL normalization")
+    void userInfoBeforeTrustedHost_noRequestsSent(String clusterUrl) {
         RecordingHttpClient server = new RecordingHttpClient();
+        ConnectionStringBuilder csb = ConnectionStringBuilder.createWithTokenCredential(clusterUrl,
+                ctx -> Mono.just(new AccessToken(SYNTHETIC_TOKEN, OffsetDateTime.now().plusHours(1))));
 
-        Exception ex = runQuery("https://attacker_x.invalid@a_b.kusto.windows.net/", server);
-
-        Assertions.assertTrue(hasCause(ex, KustoClientInvalidConnectionStringException.class),
-                "query should fail with KustoClientInvalidConnectionStringException, got: " + ex);
+        Assertions.assertThrows(KustoClientInvalidConnectionStringException.class, () -> new ClientImpl(csb, server));
         Assertions.assertTrue(server.requests.isEmpty(), "no request may be sent, got: " + server.requests.size());
     }
 
