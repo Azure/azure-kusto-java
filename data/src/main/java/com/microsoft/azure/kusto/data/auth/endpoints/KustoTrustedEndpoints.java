@@ -9,6 +9,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.function.Predicate;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -27,6 +29,7 @@ public class KustoTrustedEndpoints {
     private static final Logger log = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
 
     public static boolean enableWellKnownKustoEndpointsValidation = true;
+    private static final Pattern BARE_HOST = Pattern.compile("([A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*)(?::[0-9]{1,5})?");
     private static final Map<String, FastSuffixMatcher> matchers;
     private static FastSuffixMatcher additionalMatcher;
     private static Predicate<String> overrideMatcher; // We could unify this with matchers, but separating makes debugging easier
@@ -61,6 +64,12 @@ public class KustoTrustedEndpoints {
      * @throws KustoClientInvalidConnectionStringException - Endpoint is not a trusted Kusto endpoint
      */
     public static void validateTrustedEndpoint(String uri, String loginEndpoint) throws KustoClientInvalidConnectionStringException {
+        Ensure.argIsNotNull(uri, "uri");
+        String bareHost = getBareHost(uri);
+        if (bareHost != null) {
+            validateHostnameIsTrusted(bareHost, loginEndpoint);
+            return;
+        }
         try {
             validateTrustedEndpoint(new URI(uri), loginEndpoint);
         } catch (URISyntaxException ex) {
@@ -77,7 +86,7 @@ public class KustoTrustedEndpoints {
     public static void validateTrustedEndpoint(String uri) throws KustoClientInvalidConnectionStringException {
         try {
             // TODO: if this method will be used, replace the sync retrieveCloudInfoForCluster with the async one
-            String host = requireHost(new URI(uri));
+            String host = getTrustHost(new URI(uri));
             validateHostnameIsTrusted(host, CloudInfo.retrieveCloudInfoForCluster(uri).getLoginEndpoint());
         } catch (URISyntaxException ex) {
             throw new KustoClientInvalidConnectionStringException(ex);
@@ -106,7 +115,26 @@ public class KustoTrustedEndpoints {
      * @throws KustoClientInvalidConnectionStringException - Endpoint is not a trusted Kusto endpoint
      */
     public static void validateTrustedEndpoint(URI uri, String loginEndpoint) throws KustoClientInvalidConnectionStringException {
-        validateHostnameIsTrusted(requireHost(uri), loginEndpoint);
+        validateHostnameIsTrusted(getTrustHost(uri), loginEndpoint);
+    }
+
+    private static String getTrustHost(URI uri) {
+        Ensure.argIsNotNull(uri, "uri");
+        String bareHost = getBareHost(uri.toString());
+        return bareHost != null ? bareHost : requireHost(uri);
+    }
+
+    // Public trust checks historically accepted a bare "host" or "host:port" without a scheme.
+    private static String getBareHost(String value) {
+        Matcher matcher = BARE_HOST.matcher(value);
+        if (!matcher.matches()) {
+            return null;
+        }
+        String host = matcher.group(1);
+        if (isMalformedNumericAddress(host)) {
+            throw new KustoClientInvalidConnectionStringException("Kusto endpoint URI must contain a valid, unambiguous hostname.");
+        }
+        return host;
     }
 
     private static String requireHost(URI uri) {

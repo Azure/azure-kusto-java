@@ -330,6 +330,20 @@ public class WellKnownKustoEndpointsTests {
     }
 
     @Test
+    public void wellKnownKustoEndpoints_BareHostnames() throws URISyntaxException {
+        for (String endpoint : new String[] {"mycluster.kusto.windows.net", "mycluster.kusto.windows.net:443", "localhost:8080"}) {
+            Assertions.assertDoesNotThrow(() -> KustoTrustedEndpoints.validateTrustedEndpoint(endpoint, DEFAULT_PUBLIC_LOGIN_URL), endpoint);
+            Assertions.assertDoesNotThrow(() -> KustoTrustedEndpoints.validateTrustedEndpoint(new URI(endpoint), DEFAULT_PUBLIC_LOGIN_URL), endpoint);
+        }
+        for (String endpoint : new String[] {"unknown.example.com", "unknown_x.example.com/a.kusto.windows.net", "user@mycluster.kusto.windows.net"}) {
+            Assertions.assertThrows(KustoClientInvalidConnectionStringException.class,
+                    () -> KustoTrustedEndpoints.validateTrustedEndpoint(endpoint, DEFAULT_PUBLIC_LOGIN_URL), endpoint);
+        }
+        Assertions.assertThrows(KustoClientInvalidConnectionStringException.class,
+                () -> KustoTrustedEndpoints.validateEndpointHost("mycluster.kusto.windows.net"));
+    }
+
+    @Test
     public void wellKnownKustoEndpoints_UserInfoRejectedEvenForTrustedHost() throws URISyntaxException {
         boolean originalState = KustoTrustedEndpoints.enableWellKnownKustoEndpointsValidation;
         try {

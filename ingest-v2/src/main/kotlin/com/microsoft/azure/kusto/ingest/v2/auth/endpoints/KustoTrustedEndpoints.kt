@@ -117,6 +117,11 @@ object KustoTrustedEndpoints {
         uri: String,
         loginEndpoint: String = DEFAULT_PUBLIC_LOGIN_ENDPOINT,
     ) {
+        val bareHost = getBareHost(uri)
+        if (bareHost != null) {
+            validateHostnameIsTrusted(bareHost, loginEndpoint)
+            return
+        }
         try {
             val host = requireHost(URI(uri))
             validateHostnameIsTrusted(host, loginEndpoint)
@@ -138,8 +143,25 @@ object KustoTrustedEndpoints {
      *   trusted
      */
     fun validateTrustedEndpoint(uri: URI, loginEndpoint: String) {
-        val host = requireHost(uri)
+        val host = getBareHost(uri.toString()) ?: requireHost(uri)
         validateHostnameIsTrusted(host, loginEndpoint)
+    }
+
+    // Public trust checks historically accepted a bare "host" or "host:port"
+    // without a scheme.
+    private val bareHostRegex =
+        Regex("([A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*)(?::[0-9]{1,5})?")
+
+    private fun getBareHost(value: String): String? {
+        val host =
+            bareHostRegex.matchEntire(value)?.groupValues?.get(1)
+                ?: return null
+        if (isMalformedNumericAddress(host)) {
+            throw KustoClientInvalidConnectionStringException(
+                "Kusto endpoint URI must contain a valid, unambiguous hostname.",
+            )
+        }
+        return host
     }
 
     /**

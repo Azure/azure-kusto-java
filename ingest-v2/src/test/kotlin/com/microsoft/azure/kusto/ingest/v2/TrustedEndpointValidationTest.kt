@@ -206,6 +206,32 @@ class TrustedEndpointValidationTest {
     }
 
     @Test
+    fun `bare hostnames are validated by the public trust check`() {
+        listOf(
+            "mycluster.kusto.windows.net",
+            "mycluster.kusto.windows.net:443",
+            "localhost:8080",
+        )
+            .forEach { endpoint ->
+                assertDoesNotThrow(endpoint) {
+                    KustoTrustedEndpoints.validateTrustedEndpoint(endpoint)
+                }
+            }
+        listOf(
+            "unknown.example.com",
+            "unknown_x.example.com/a.kusto.windows.net",
+            "user@mycluster.kusto.windows.net",
+        )
+            .forEach { endpoint ->
+                assertThrows<KustoClientInvalidConnectionStringException>(
+                    endpoint,
+                ) {
+                    KustoTrustedEndpoints.validateTrustedEndpoint(endpoint)
+                }
+            }
+    }
+
+    @Test
     fun `malformed numeric host is rejected when trust validation is disabled`() {
         KustoTrustedEndpoints.enableWellKnownKustoEndpointsValidation = false
         assertThrows<KustoClientInvalidConnectionStringException> {

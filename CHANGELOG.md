@@ -7,8 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- data: endpoint trust checks now use the same host parsed by `java.net.URL`, which supports local underscore hostnames such as `kusto_emulator` and does not treat a trusted-looking path suffix as the hostname. Endpoints with user info (`user@host`) or malformed numeric hosts are rejected. `ClientImpl` rejects endpoints with no unambiguous request host before fetching metadata.
-- ingest-v2: endpoint trust checks now use the host parsed by Ktor, including local underscore hostnames when validation is disabled or the host is explicitly trusted. Endpoints with user info or malformed numeric hosts are rejected. `skipSecurityChecks()` skips trust policy, not hostname validation.
+- data: endpoint trust checks now use the same host parsed by `java.net.URL`, which supports local underscore hostnames such as `kusto_emulator` and does not treat a trusted-looking path suffix as the hostname. Endpoints with user info (`user@host`) or malformed numeric hosts are rejected. `ClientImpl` rejects endpoints with no unambiguous request host before fetching metadata. `KustoTrustedEndpoints.validateTrustedEndpoint` still accepts a bare `host` or `host:port` without a scheme.
+- ingest-v2: endpoint trust checks now use the host parsed by Ktor, including local underscore hostnames when validation is disabled or the host is explicitly trusted. Endpoints with user info or malformed numeric hosts are rejected. `skipSecurityChecks()` skips trust policy, not hostname validation. `KustoTrustedEndpoints.validateTrustedEndpoint` still accepts a bare `host` or `host:port` without a scheme.
 
 ## [8.0.4] - 2026-12-18
 
