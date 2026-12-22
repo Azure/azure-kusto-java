@@ -578,9 +578,6 @@ class StreamingIngestClientTest {
         return Stream.of(
                 Arguments.of("https://testendpoint.dev.kusto.windows.net", "https://testendpoint.dev.kusto.windows.net"),
                 Arguments.of("https://shouldwork", "https://shouldwork"),
-                Arguments.of("https://192.shouldwork.1.1", "https://192.shouldwork.1.1"),
-                Arguments.of("https://2345:shouldwork:0425", "https://2345:shouldwork:0425"),
-                Arguments.of("https://376.568.1564.1564", "https://376.568.1564.1564"),
                 Arguments.of("https://192.168.1.1", "https://192.168.1.1"),
                 Arguments.of("https://[2345:0425:2ca1:0000:0000:0567:5673:23b5]", "https://[2345:0425:2ca1:0000:0000:0567:5673:23b5]"),
                 Arguments.of("https://127.0.0.1", "https://127.0.0.1"),
@@ -600,9 +597,6 @@ class StreamingIngestClientTest {
         return Stream.of(
                 Arguments.of("https://testendpoint.dev.kusto.windows.net", "https://testendpoint.dev.kusto.windows.net"),
                 Arguments.of("https://shouldwork", "https://shouldwork"),
-                Arguments.of("https://192.shouldwork.1.1", "https://192.shouldwork.1.1"),
-                Arguments.of("https://2345:shouldwork:0425", "https://2345:shouldwork:0425"),
-                Arguments.of("https://376.568.1564.1564", "https://376.568.1564.1564"),
                 Arguments.of("https://192.168.1.1", "https://192.168.1.1"),
                 Arguments.of("https://[2345:0425:2ca1:0000:0000:0567:5673:23b5]", "https://[2345:0425:2ca1:0000:0000:0567:5673:23b5]"),
                 Arguments.of("https://127.0.0.1", "https://127.0.0.1"),
@@ -616,6 +610,20 @@ class StreamingIngestClientTest {
         StreamingIngestClient client = IngestClientFactory.createStreamingIngestClient(ConnectionStringBuilder.createWithUserPrompt(csb), null, false);
         assertNotNull(client);
         assertEquals(toCompare, client.connectionDataSource);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "https://192.shouldwork.1.1, true",
+            "https://192.shouldwork.1.1, false",
+            "https://2345:shouldwork:0425, true",
+            "https://2345:shouldwork:0425, false",
+            "https://376.568.1564.1564, true",
+            "https://376.568.1564.1564, false"
+    })
+    void autoCorrectEndpoint_UnparsableHost_Throws(String csb, boolean autoCorrectEndpoint) {
+        assertThrows(URISyntaxException.class,
+                () -> IngestClientFactory.createStreamingIngestClient(ConnectionStringBuilder.createWithUserPrompt(csb), null, autoCorrectEndpoint));
     }
 
     // Verifies the given stream is compressed correctly and matches the anticipated data content
