@@ -136,7 +136,11 @@ object KustoTrustedEndpoints {
      *   trusted
      */
     fun validateTrustedEndpoint(uri: URI, loginEndpoint: String) {
-        val host = uri.host ?: uri.toString()
+        val host =
+            uri.host
+                ?: throw KustoClientInvalidConnectionStringException(
+                    "Kusto endpoint URI must contain a valid hostname.",
+                )
         validateHostnameIsTrusted(host, loginEndpoint)
     }
 

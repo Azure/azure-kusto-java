@@ -16,11 +16,20 @@ public class UriUtils {
 
     public static String createClusterURLFrom(final String clusterURI) throws URISyntaxException {
         URI clusterUrlForParsing = new URI(clusterURI);
-        String host = clusterUrlForParsing.getHost();
         Objects.requireNonNull(clusterUrlForParsing.getAuthority(), "clusterUri must have uri authority component");
-        String auth = clusterUrlForParsing.getAuthority().toLowerCase();
+        if (clusterUrlForParsing.getHost() == null) {
+            // ";fed=true" directly after the authority prevents host parsing; strip it and parse again
+            String auth = clusterUrlForParsing.getRawAuthority();
+            String strippedAuth = StringUtils.removeEndIgnoreCase(auth, FEDERATED_SECURITY_SUFFIX);
+            if (!strippedAuth.equals(auth)) {
+                String rawPath = clusterUrlForParsing.getRawPath();
+                clusterUrlForParsing = new URI(clusterUrlForParsing.getScheme() + "://" + strippedAuth + (rawPath == null ? "" : rawPath));
+            }
+        }
+
+        String host = clusterUrlForParsing.getHost();
         if (host == null) {
-            host = StringUtils.removeEndIgnoreCase(auth, FEDERATED_SECURITY_SUFFIX);
+            throw new URISyntaxException(clusterURI, "Cluster URL must contain a valid hostname");
         }
 
         String path = clusterUrlForParsing.getPath();

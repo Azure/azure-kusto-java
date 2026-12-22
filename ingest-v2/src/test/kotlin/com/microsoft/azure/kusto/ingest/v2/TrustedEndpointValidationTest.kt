@@ -5,11 +5,28 @@ package com.microsoft.azure.kusto.ingest.v2
 import com.azure.core.credential.AccessToken
 import com.azure.core.credential.TokenCredential
 import com.azure.core.credential.TokenRequestContext
+import com.microsoft.azure.kusto.ingest.v2.apis.DefaultApi
 import com.microsoft.azure.kusto.ingest.v2.auth.endpoints.KustoTrustedEndpoints
 import com.microsoft.azure.kusto.ingest.v2.builders.QueuedIngestClientBuilder
 import com.microsoft.azure.kusto.ingest.v2.builders.StreamingIngestClientBuilder
+import com.microsoft.azure.kusto.ingest.v2.common.models.ClientDetails
 import com.microsoft.azure.kusto.ingest.v2.exceptions.KustoClientInvalidConnectionStringException
+import io.ktor.client.engine.HttpClientEngineBase
+import io.ktor.client.engine.HttpClientEngineConfig
+import io.ktor.client.engine.callContext
+import io.ktor.client.plugins.HttpTimeoutCapability
+import io.ktor.client.request.HttpRequestData
+import io.ktor.client.request.HttpResponseData
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpProtocolVersion
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.headersOf
+import io.ktor.util.date.GMTDate
+import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.InternalAPI
+import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
@@ -19,6 +36,8 @@ import org.junit.jupiter.api.parallel.Execution
 import org.junit.jupiter.api.parallel.ExecutionMode
 import reactor.core.publisher.Mono
 import java.time.OffsetDateTime
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertTrue
 
 /**
@@ -186,6 +205,14 @@ class TrustedEndpointValidationTest {
     // ============================================================================
 
     @Test
+    fun `hostless URI is rejected when trust validation is disabled`() {
+        KustoTrustedEndpoints.enableWellKnownKustoEndpointsValidation = false
+        assertThrows<KustoClientInvalidConnectionStringException> {
+            KustoTrustedEndpoints.validateTrustedEndpoint("/relative-endpoint")
+        }
+    }
+
+    @Test
     @DisplayName("Global validation flag can disable endpoint checks")
     fun `global validation flag disables endpoint checks`() {
         // Disable validation globally
@@ -294,6 +321,37 @@ class TrustedEndpointValidationTest {
 
     @Test
     @DisplayName(
+        "validateTrustedEndpoint rejects unparsable hosts with a trusted suffix in the path",
+    )
+    fun `validateTrustedEndpoint rejects unparsable hosts with trusted suffix in path`() {
+        listOf(
+            "https://unknown_x.example.com/a.kusto.windows.net",
+            "http://unknown_x.example.com:8080/a.kusto.windows.net",
+            "https://user@unknown_x.example.com/a.kusto.windows.net",
+            "https://localhost_x.example.com/a.kusto.windows.net",
+        )
+            .forEach { endpoint ->
+                assertTrue(
+                    java.net.URI(endpoint).host == null,
+                    "precondition: host must be unparsable for $endpoint",
+                )
+                assertThrows<KustoClientInvalidConnectionStringException>(
+                    "Endpoint $endpoint should not be trusted",
+                ) {
+                    KustoTrustedEndpoints.validateTrustedEndpoint(endpoint)
+                }
+                assertThrows<KustoClientInvalidConnectionStringException>(
+                    "Builder should reject $endpoint",
+                ) {
+                    StreamingIngestClientBuilder.create(endpoint)
+                        .withAuthentication(mockTokenCredential)
+                        .build()
+                }
+            }
+    }
+
+    @Test
+    @DisplayName(
         "KustoTrustedEndpoints.validateTrustedEndpoint passes for trusted",
     )
     fun `validateTrustedEndpoint passes for trusted endpoints`() {
@@ -302,5 +360,131 @@ class TrustedEndpointValidationTest {
                 "https://mycluster.kusto.windows.net",
             )
         }
+    }
+
+    // ============================================================================
+    // IN-MEMORY END-TO-END TESTS - fake server records every request
+    // ============================================================================
+
+    /**
+     * Fake server: answers unauthenticated requests with a bearer challenge and
+     * authenticated ones with 200, recording everything it receives.
+     */
+    private class RecordingEngine : HttpClientEngineBase("recording") {
+        val requests = CopyOnWriteArrayList<HttpRequestData>()
+        override val config = HttpClientEngineConfig()
+        override val supportedCapabilities = setOf(HttpTimeoutCapability)
+
+        @OptIn(InternalAPI::class)
+        override suspend fun execute(data: HttpRequestData): HttpResponseData {
+            requests += data
+            val authorized = data.headers[HttpHeaders.Authorization] != null
+            return HttpResponseData(
+                if (authorized) {
+                    HttpStatusCode.OK
+                } else {
+                    HttpStatusCode.Unauthorized
+                },
+                GMTDate(),
+                if (authorized) {
+                    headersOf(HttpHeaders.ContentType, "application/json")
+                } else {
+                    headersOf(HttpHeaders.WWWAuthenticate, "Bearer")
+                },
+                HttpProtocolVersion.HTTP_1_1,
+                ByteReadChannel("{}"),
+                callContext(),
+            )
+        }
+    }
+
+    private fun countingCredential(tokenRequests: AtomicInteger) =
+        TokenCredential { _: TokenRequestContext ->
+            tokenRequests.incrementAndGet()
+            Mono.just(
+                AccessToken(
+                    SYNTHETIC_TOKEN,
+                    OffsetDateTime.now().plusHours(1),
+                ),
+            )
+        }
+
+    private fun apiClient(
+        dmUrl: String,
+        engine: RecordingEngine,
+        credential: TokenCredential,
+    ) =
+        object :
+            KustoBaseApiClient(
+                dmUrl = dmUrl,
+                tokenCredential = credential,
+                clientDetails = ClientDetails.createDefault(),
+            ) {
+            override val api =
+                DefaultApi(
+                    baseUrl = dmUrl,
+                    httpClientEngine = engine,
+                    httpClientConfig = setupConfig,
+                )
+        }
+
+    @Test
+    @DisplayName("Control: a trusted endpoint receives an authorized request")
+    fun `trusted endpoint receives an authorized request`() {
+        val engine = RecordingEngine()
+        val trustedHost = "ingest-mycluster.kusto.windows.net"
+        val client =
+            apiClient(
+                "https://$trustedHost",
+                engine,
+                countingCredential(AtomicInteger()),
+            )
+
+        runBlocking { client.api.getIngestConfiguration() }
+
+        assertTrue(
+            engine.requests.any {
+                it.url.host == trustedHost &&
+                    it.headers[HttpHeaders.Authorization] ==
+                    "Bearer $SYNTHETIC_TOKEN"
+            },
+            "expected an authorized request to $trustedHost, got ${engine.requests.size} request(s)",
+        )
+    }
+
+    @Test
+    @DisplayName(
+        "Unparsable host with a trusted suffix in the path is rejected before any request or token",
+    )
+    fun `unparsable host sends no requests and acquires no token`() {
+        val untrustedHost = "unknown_x.example.com"
+        val endpoint = "https://$untrustedHost/a.kusto.windows.net"
+        assertTrue(
+            java.net.URI(endpoint).host == null,
+            "precondition: host must be unparsable",
+        )
+        val engine = RecordingEngine()
+        val tokenRequests = AtomicInteger()
+
+        assertThrows<KustoClientInvalidConnectionStringException> {
+            apiClient(endpoint, engine, countingCredential(tokenRequests))
+        }
+
+        assertTrue(
+            engine.requests.none {
+                it.url.toString().contains(untrustedHost) &&
+                    it.headers[HttpHeaders.Authorization] != null
+            },
+            "authorized request sent to $untrustedHost",
+        )
+        assertTrue(
+            engine.requests.isEmpty(),
+            "malformed endpoint must not cause any request, got ${engine.requests.size}",
+        )
+        assertEquals(0, tokenRequests.get(), "no token should be acquired")
+    }
+
+    private companion object {
+        const val SYNTHETIC_TOKEN = "synthetic-token-not-a-secret"
     }
 }

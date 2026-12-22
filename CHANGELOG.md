@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- data: a cluster URL whose hostname `java.net.URI` cannot parse (for example one containing `_`) is now rejected when the client is created, with `URISyntaxException`, before any request is sent. Before, the raw authority was kept. `KustoTrustedEndpoints.validateTrustedEndpoint` now throws `KustoClientInvalidConnectionStringException` for such a URI, even when `enableWellKnownKustoEndpointsValidation` is `false`.
+- ingest-v2: building a client for an endpoint whose hostname cannot be parsed now throws `KustoClientInvalidConnectionStringException`, and `KustoTrustedEndpoints.validateTrustedEndpoint` rejects such a URI even when validation is disabled.
+
 ## [8.0.4] - 2026-12-18
 
 ### Added

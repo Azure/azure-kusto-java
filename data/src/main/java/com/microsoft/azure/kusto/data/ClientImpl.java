@@ -5,6 +5,7 @@ package com.microsoft.azure.kusto.data;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -23,6 +24,7 @@ import com.microsoft.azure.kusto.data.auth.endpoints.KustoTrustedEndpoints;
 import com.microsoft.azure.kusto.data.exceptions.DataClientException;
 import com.microsoft.azure.kusto.data.exceptions.DataServiceException;
 import com.microsoft.azure.kusto.data.exceptions.ExceptionUtils;
+import com.microsoft.azure.kusto.data.exceptions.KustoClientInvalidConnectionStringException;
 import com.microsoft.azure.kusto.data.exceptions.KustoServiceQueryError;
 import com.microsoft.azure.kusto.data.exceptions.ParseException;
 import com.microsoft.azure.kusto.data.http.HttpClientFactory;
@@ -224,11 +226,22 @@ class ClientImpl extends BaseClient {
             return Mono.empty();
         }
 
-        return CloudInfo.retrieveCloudInfoForClusterAsync(clusterUrl, this.httpClient)
-                .map(CloudInfo::getLoginEndpoint)
-                .doOnNext(loginEndpoint -> KustoTrustedEndpoints.validateTrustedEndpoint(clusterUrl, loginEndpoint))
-                .doOnSuccess(ignored -> endpointValidated = true)
-                .then();
+        return Mono.defer(() -> {
+            // Reject before fetching metadata so that no request at all reaches a host we cannot validate
+            try {
+                if (new URI(clusterUrl).getHost() == null) {
+                    return Mono.error(new KustoClientInvalidConnectionStringException("Kusto endpoint URI must contain a valid hostname."));
+                }
+            } catch (URISyntaxException e) {
+                return Mono.error(new KustoClientInvalidConnectionStringException(clusterUrl, e.getMessage(), e));
+            }
+
+            return CloudInfo.retrieveCloudInfoForClusterAsync(clusterUrl, this.httpClient)
+                    .map(CloudInfo::getLoginEndpoint)
+                    .doOnNext(loginEndpoint -> KustoTrustedEndpoints.validateTrustedEndpoint(clusterUrl, loginEndpoint))
+                    .doOnSuccess(ignored -> endpointValidated = true)
+                    .then();
+        });
     }
 
     @Override

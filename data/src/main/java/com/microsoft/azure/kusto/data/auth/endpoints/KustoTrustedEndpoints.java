@@ -76,7 +76,8 @@ public class KustoTrustedEndpoints {
     public static void validateTrustedEndpoint(String uri) throws KustoClientInvalidConnectionStringException {
         try {
             // TODO: if this method will be used, replace the sync retrieveCloudInfoForCluster with the async one
-            validateTrustedEndpoint(new URI(uri), CloudInfo.retrieveCloudInfoForCluster(uri).getLoginEndpoint());
+            String host = requireHost(new URI(uri));
+            validateHostnameIsTrusted(host, CloudInfo.retrieveCloudInfoForCluster(uri).getLoginEndpoint());
         } catch (URISyntaxException ex) {
             throw new KustoClientInvalidConnectionStringException(ex);
         }
@@ -90,10 +91,16 @@ public class KustoTrustedEndpoints {
      * @throws KustoClientInvalidConnectionStringException - Endpoint is not a trusted Kusto endpoint
      */
     public static void validateTrustedEndpoint(URI uri, String loginEndpoint) throws KustoClientInvalidConnectionStringException {
+        validateHostnameIsTrusted(requireHost(uri), loginEndpoint);
+    }
+
+    private static String requireHost(URI uri) {
         Ensure.argIsNotNull(uri, "uri");
         String host = uri.getHost();
-        // Check that target hostname is trusted and can accept security token
-        validateHostnameIsTrusted(host != null ? host : uri.toString(), loginEndpoint);
+        if (host == null) {
+            throw new KustoClientInvalidConnectionStringException("Kusto endpoint URI must contain a valid hostname.");
+        }
+        return host;
     }
 
     /**
