@@ -33,14 +33,14 @@
     </developers>
 
     <properties>
-        <revision>8.0.4</revision> <!-- CHANGE THIS to match project version in the root (not technically parent) pom -->
+        <revision>8.0.5</revision> <!-- CHANGE THIS to match project version in the root (not technically parent) pom -->
         <java.version>11</java.version>
         <maven-jar-plugin.version>3.2.0</maven-jar-plugin.version>
         <maven-compiler-plugin.version>3.8.1</maven-compiler-plugin.version>
         <maven-assembly-plugin.version>3.3.0</maven-assembly-plugin.version>
         <slf4j.version>1.8.0-beta4</slf4j.version>
         <json.version>20201115</json.version>
-        <ingest-v2.revision>0.0.3-beta</ingest-v2.revision>
+        <ingest-v2.revision>0.0.4-beta</ingest-v2.revision>
         <azure-identity.version>1.18.2</azure-identity.version>
         <msal4j.version>1.24.1</msal4j.version>
     </properties>
