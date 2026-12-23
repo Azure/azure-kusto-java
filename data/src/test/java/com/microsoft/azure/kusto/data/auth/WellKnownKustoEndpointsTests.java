@@ -1,5 +1,6 @@
 package com.microsoft.azure.kusto.data.auth;
 
+import com.microsoft.azure.kusto.data.UriUtils;
 import com.microsoft.azure.kusto.data.auth.endpoints.KustoTrustedEndpoints;
 import com.microsoft.azure.kusto.data.auth.endpoints.MatchRule;
 import com.microsoft.azure.kusto.data.auth.endpoints.WellKnownKustoEndpointsData;
@@ -264,6 +265,27 @@ public class WellKnownKustoEndpointsTests {
     }
 
     @Test
+    @DisplayName("Untrusted hosts that java.net.URI cannot parse are rejected even when the URI ends with a trusted suffix")
+    public void wellKnownKustoEndpoints_UnparsableHostNegativeTest() throws URISyntaxException {
+        for (String clusterName : new String[] {
+                "https://unknown_x.example.com/a.kusto.windows.net",
+                "http://unknown_x.example.com:8080/a.kusto.windows.net",
+                "https://user@unknown_x.example.com/a.kusto.windows.net",
+                "https://localhost_x.example.com/a.kusto.windows.net"
+        }) {
+            Assertions.assertNull(new URI(clusterName).getHost(), "precondition: host must be unparsable for " + clusterName);
+
+            checkEndpoint(clusterName, DEFAULT_PUBLIC_LOGIN_URL, true);
+
+            // URL normalization preserves the raw authority; hostname validation must still reject it.
+            String normalizedClusterUrl = UriUtils.createClusterURLFrom(clusterName);
+            Assertions.assertThrows(KustoClientInvalidConnectionStringException.class,
+                    () -> KustoTrustedEndpoints.validateTrustedEndpoint(normalizedClusterUrl, DEFAULT_PUBLIC_LOGIN_URL),
+                    "normalized cluster URL should not be trusted: " + normalizedClusterUrl);
+        }
+    }
+
+    @Test
     public void wellKnownKustoEndpoints_OverrideTest() throws KustoClientInvalidConnectionStringException, URISyntaxException {
         try {
             KustoTrustedEndpoints.setOverridePolicy(hostname -> true);
@@ -279,6 +301,79 @@ public class WellKnownKustoEndpointsTests {
             checkEndpoint("https://bing.com", DEFAULT_PUBLIC_LOGIN_URL, true);
         } finally {
             KustoTrustedEndpoints.setOverridePolicy(null);
+        }
+    }
+
+    @Test
+    public void rejectsHostlessUriWhenTrustValidationIsDisabled() {
+        boolean originalState = KustoTrustedEndpoints.enableWellKnownKustoEndpointsValidation;
+        try {
+            KustoTrustedEndpoints.enableWellKnownKustoEndpointsValidation = false;
+            Assertions.assertThrows(KustoClientInvalidConnectionStringException.class,
+                    () -> KustoTrustedEndpoints.validateTrustedEndpoint("/relative-endpoint", DEFAULT_PUBLIC_LOGIN_URL));
+            Assertions.assertDoesNotThrow(() -> KustoTrustedEndpoints.validateTrustedEndpoint(
+                    new URI("http://kusto_emulator:8080"), DEFAULT_PUBLIC_LOGIN_URL));
+        } finally {
+            KustoTrustedEndpoints.enableWellKnownKustoEndpointsValidation = originalState;
+        }
+    }
+
+    @Test
+    public void wellKnownKustoEndpoints_UnderscoreHostCanBeExplicitlyTrusted() throws URISyntaxException {
+        try {
+            KustoTrustedEndpoints.addTrustedHosts(Arrays.asList(new MatchRule("kusto_emulator", true)), true);
+            Assertions.assertDoesNotThrow(() -> KustoTrustedEndpoints.validateTrustedEndpoint(
+                    new URI("http://kusto_emulator:8080"), DEFAULT_PUBLIC_LOGIN_URL));
+        } finally {
+            KustoTrustedEndpoints.addTrustedHosts(null, true);
+        }
+    }
+
+    @Test
+    public void wellKnownKustoEndpoints_BareHostnames() throws URISyntaxException {
+        for (String endpoint : new String[] {"mycluster.kusto.windows.net", "mycluster.kusto.windows.net:443", "localhost:8080"}) {
+            Assertions.assertDoesNotThrow(() -> KustoTrustedEndpoints.validateTrustedEndpoint(endpoint, DEFAULT_PUBLIC_LOGIN_URL), endpoint);
+            Assertions.assertDoesNotThrow(() -> KustoTrustedEndpoints.validateTrustedEndpoint(new URI(endpoint), DEFAULT_PUBLIC_LOGIN_URL), endpoint);
+        }
+        for (String endpoint : new String[] {"unknown.example.com", "unknown_x.example.com/a.kusto.windows.net", "user@mycluster.kusto.windows.net"}) {
+            Assertions.assertThrows(KustoClientInvalidConnectionStringException.class,
+                    () -> KustoTrustedEndpoints.validateTrustedEndpoint(endpoint, DEFAULT_PUBLIC_LOGIN_URL), endpoint);
+        }
+        Assertions.assertThrows(KustoClientInvalidConnectionStringException.class,
+                () -> KustoTrustedEndpoints.validateEndpointHost("mycluster.kusto.windows.net"));
+    }
+
+    @Test
+    public void wellKnownKustoEndpoints_UserInfoRejectedEvenForTrustedHost() throws URISyntaxException {
+        boolean originalState = KustoTrustedEndpoints.enableWellKnownKustoEndpointsValidation;
+        try {
+            for (boolean validation : new boolean[] {true, false}) {
+                KustoTrustedEndpoints.enableWellKnownKustoEndpointsValidation = validation;
+                for (String endpoint : new String[] {
+                        "https://attacker_x.invalid@a_b.kusto.windows.net/",
+                        "https://user@mycluster.kusto.windows.net"
+                }) {
+                    Assertions.assertThrows(KustoClientInvalidConnectionStringException.class,
+                            () -> KustoTrustedEndpoints.validateEndpointHost(endpoint), endpoint);
+                    Assertions.assertThrows(KustoClientInvalidConnectionStringException.class,
+                            () -> KustoTrustedEndpoints.validateTrustedEndpoint(new URI(endpoint), DEFAULT_PUBLIC_LOGIN_URL), endpoint);
+                }
+            }
+        } finally {
+            KustoTrustedEndpoints.enableWellKnownKustoEndpointsValidation = originalState;
+        }
+    }
+
+    @Test
+    public void wellKnownKustoEndpoints_MalformedNumericHostRejectedWhenValidationDisabled() throws URISyntaxException {
+        boolean originalState = KustoTrustedEndpoints.enableWellKnownKustoEndpointsValidation;
+        KustoTrustedEndpoints.enableWellKnownKustoEndpointsValidation = false;
+        try {
+            Assertions.assertThrows(KustoClientInvalidConnectionStringException.class,
+                    () -> KustoTrustedEndpoints.validateTrustedEndpoint(
+                            new URI("https://376.568.1564.1564"), DEFAULT_PUBLIC_LOGIN_URL));
+        } finally {
+            KustoTrustedEndpoints.enableWellKnownKustoEndpointsValidation = originalState;
         }
     }
 

@@ -5,6 +5,7 @@ package com.microsoft.azure.kusto.data;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -23,6 +24,7 @@ import com.microsoft.azure.kusto.data.auth.endpoints.KustoTrustedEndpoints;
 import com.microsoft.azure.kusto.data.exceptions.DataClientException;
 import com.microsoft.azure.kusto.data.exceptions.DataServiceException;
 import com.microsoft.azure.kusto.data.exceptions.ExceptionUtils;
+import com.microsoft.azure.kusto.data.exceptions.KustoClientInvalidConnectionStringException;
 import com.microsoft.azure.kusto.data.exceptions.KustoServiceQueryError;
 import com.microsoft.azure.kusto.data.exceptions.ParseException;
 import com.microsoft.azure.kusto.data.http.HttpClientFactory;
@@ -65,7 +67,13 @@ class ClientImpl extends BaseClient {
 
     public ClientImpl(ConnectionStringBuilder csb, HttpClient httpClient) throws URISyntaxException {
         super(httpClient);
-        String clusterURL = UriUtils.createClusterURLFrom(csb.getClusterUrl());
+        URI originalClusterUri = new URI(csb.getClusterUrl());
+        String rawAuthority = originalClusterUri.getRawAuthority();
+        // Normalization can discard user info, so check the original authority first.
+        if (rawAuthority != null && rawAuthority.contains("@")) {
+            throw new KustoClientInvalidConnectionStringException("Kusto endpoint URI must not contain user info.");
+        }
+        String clusterURL = UriUtils.createClusterURLFrom(originalClusterUri);
         csb.setClusterUrl(clusterURL);
         clusterUrl = csb.getClusterUrl();
         aadAuthenticationHelper = clusterUrl.toLowerCase().startsWith(CloudInfo.LOCALHOST) ? null : TokenProviderFactory.createTokenProvider(csb, httpClient);
@@ -224,11 +232,20 @@ class ClientImpl extends BaseClient {
             return Mono.empty();
         }
 
-        return CloudInfo.retrieveCloudInfoForClusterAsync(clusterUrl, this.httpClient)
-                .map(CloudInfo::getLoginEndpoint)
-                .doOnNext(loginEndpoint -> KustoTrustedEndpoints.validateTrustedEndpoint(clusterUrl, loginEndpoint))
-                .doOnSuccess(ignored -> endpointValidated = true)
-                .then();
+        return Mono.defer(() -> {
+            // Reject before fetching metadata so that no request at all reaches a host we cannot validate
+            try {
+                KustoTrustedEndpoints.validateEndpointHost(clusterUrl);
+            } catch (KustoClientInvalidConnectionStringException e) {
+                return Mono.error(e);
+            }
+
+            return CloudInfo.retrieveCloudInfoForClusterAsync(clusterUrl, this.httpClient)
+                    .map(CloudInfo::getLoginEndpoint)
+                    .doOnNext(loginEndpoint -> KustoTrustedEndpoints.validateTrustedEndpoint(clusterUrl, loginEndpoint))
+                    .doOnSuccess(ignored -> endpointValidated = true)
+                    .then();
+        });
     }
 
     @Override

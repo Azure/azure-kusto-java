@@ -15,7 +15,10 @@ public class UriUtils {
     }
 
     public static String createClusterURLFrom(final String clusterURI) throws URISyntaxException {
-        URI clusterUrlForParsing = new URI(clusterURI);
+        return createClusterURLFrom(new URI(clusterURI));
+    }
+
+    static String createClusterURLFrom(URI clusterUrlForParsing) throws URISyntaxException {
         String host = clusterUrlForParsing.getHost();
         Objects.requireNonNull(clusterUrlForParsing.getAuthority(), "clusterUri must have uri authority component");
         String auth = clusterUrlForParsing.getAuthority().toLowerCase();
