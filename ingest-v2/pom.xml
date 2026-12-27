@@ -25,7 +25,7 @@
         <slf4j.version>2.0.9</slf4j.version>
         <spotless.version>2.46.1</spotless.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <dokka.version>1.9.20</dokka.version>
+        <dokka.version>2.3.1</dokka.version>
         <kotlin.compiler.incremental>true</kotlin.compiler.incremental>
     </properties>
     <parent>
@@ -418,7 +418,7 @@
             <plugin>
                 <groupId>org.jacoco</groupId>
                 <artifactId>jacoco-maven-plugin</artifactId>
-                <version>0.8.11</version> <!-- Use the latest version -->
+                <version>${jacoco.version}</version>
                 <executions>
                     <execution>
                         <id>prepare-agent</id>
