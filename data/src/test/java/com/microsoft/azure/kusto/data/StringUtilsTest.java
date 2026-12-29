@@ -17,6 +17,8 @@ import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.util.concurrent.atomic.AtomicReference;
+
 /**
  * Test class for the string utility methods added to Utils.java.
  * These methods replace functionality previously provided by Apache Commons Lang3 StringUtils.
@@ -678,4 +680,76 @@ class StringUtilsTest {
         assertEquals(expectedComplex, StringUtils.unescapeJava(complex));
     }
 
+    @Test
+    @DisplayName("normalizeEntityName should quote and escape names")
+    void normalizeEntityName_QuotesAndEscapes() {
+        assertEquals("['table']", StringUtils.normalizeEntityName("table"));
+        assertEquals("[\"it's\"]", StringUtils.normalizeEntityName("it's"));
+        assertEquals("[\"a'\\\"]; .drop table t\"]", StringUtils.normalizeEntityName("a'\"]; .drop table t"));
+        assertEquals("['a\\\\']", StringUtils.normalizeEntityName("a\\"));
+        assertEquals("['already']", StringUtils.normalizeEntityName("['already']"));
+        assertEquals("[\"it's\"]", StringUtils.normalizeEntityName("[\"it's\"]"));
+        assertEquals("['a\\'b']", StringUtils.normalizeEntityName("['a\\'b']"));
+        assertEquals("['a\\tb\\u00A0c\\\\\\\"']", StringUtils.normalizeEntityName("['a\\tb\\u00A0c\\\\\\\"']"));
+        assertEquals("['a\\nb\\rc']", StringUtils.normalizeEntityName("a\nb\rc"));
+        assertNull(StringUtils.normalizeEntityName(null));
+        assertEquals("['']", StringUtils.normalizeEntityName(""));
+        assertEquals("['\\n']", StringUtils.normalizeEntityName("\n"));
+        assertEquals("[' ']", StringUtils.normalizeEntityName(" "));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"['T\\x41']", "['\\a\\b\\f\\v\\t']", "['\\U0001F600']", "[\"\\x7e\\\"\"]", "['\\0']", "['\\7a']", "['\\101']",
+            "['\\377']", "['\\400']", "['\\12z']"})
+    @DisplayName("normalizeEntityName should pass through bracketed names using any valid KQL escape")
+    void normalizeEntityName_ValidKqlEscapes_PassThrough(String input) {
+        assertEquals(input, StringUtils.normalizeEntityName(input));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"['t'] | take 1", "['t']; .drop table x", "[t]", "['t'", "['a'b']", "[\"a\"b\"]", "['t']['u']", "['a\\']",
+            "['name\\q']", "['a\nb']", "[\"a\rb\"]", "['a\\u12']", "['a\\u12G4']", "['a\\u\uFF10\uFF10\uFF10\uFF10']",
+            "['T\\x4']", "['T\\xG1']", "['\\U0001F60']", "['\\U0001F60G']", "['\\8']", "['\\9a']", "['\\x41\\']"})
+    @DisplayName("normalizeEntityName should quote inputs that are not a single well-formed bracketed identifier")
+    void normalizeEntityName_MalformedBracketInput_IsQuoted(String input) {
+        String result = StringUtils.normalizeEntityName(input);
+        assertNotEquals(input, result);
+        assertTrue(result.startsWith("[\"") || result.startsWith("['"));
+        assertEquals(result, StringUtils.normalizeEntityName(result));
+        assertFalse(result.contains("\n") || result.contains("\r"));
+    }
+
+    @Test
+    @DisplayName("normalizeEntityName should handle 1,024-char names on a small thread stack")
+    void normalizeEntityName_LongName_DoesNotOverflowStack() throws InterruptedException {
+        StringBuilder content = new StringBuilder();
+        while (content.length() < 1020) {
+            content.append("a\\'");
+        }
+        String quoted = "['" + content.substring(0, 1020) + "']";
+        String raw = repeat("a'\"", 342).substring(0, 1024);
+        assertEquals(1024, quoted.length());
+
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread thread = new Thread(null, () -> {
+            try {
+                assertEquals(quoted, StringUtils.normalizeEntityName(quoted));
+                String normalized = StringUtils.normalizeEntityName(raw);
+                assertEquals(normalized, StringUtils.normalizeEntityName(normalized));
+            } catch (Throwable t) {
+                failure.set(t);
+            }
+        }, "small-stack", 512 * 1024);
+        thread.start();
+        thread.join();
+        assertNull(failure.get(), () -> String.valueOf(failure.get()));
+    }
+
+    private static String repeat(String s, int count) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < count; i++) {
+            sb.append(s);
+        }
+        return sb.toString();
+    }
 }

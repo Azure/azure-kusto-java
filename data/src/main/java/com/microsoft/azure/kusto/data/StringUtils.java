@@ -24,15 +24,117 @@ public class StringUtils {
     }
 
     public static String normalizeEntityName(String name) {
-        if (isBlank(name)) {
+        if (name == null || isBracketQuotedIdentifier(name)) {
             return name;
-        } else if (name.startsWith("[")) {
-            return name;
-        } else if (!name.contains("'")) {
-            return "['" + name + "']";
-        } else {
-            return "[\"" + name + "\"]";
         }
+
+        char quote = name.indexOf('\'') < 0 ? '\'' : '"';
+        StringBuilder sb = new StringBuilder(name.length() + 8).append('[').append(quote);
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c == '\\' || c == quote) {
+                sb.append('\\').append(c);
+            } else if (c == '\n') {
+                sb.append("\\n");
+            } else if (c == '\r') {
+                sb.append("\\r");
+            } else {
+                sb.append(c);
+            }
+        }
+        return sb.append(quote).append(']').toString();
+    }
+
+    /**
+     * Returns true if the value is exactly one well-formed ['...'] or ["..."] identifier: no unescaped enclosing quote
+     * or raw line break inside, and only valid KQL escape sequences. Mirrors the string-literal lexing in
+     * Kusto.Language's TokenParser (ScanStringLiteralContent / ScanStringEscape).
+     */
+    private static boolean isBracketQuotedIdentifier(String value) {
+        int length = value.length();
+        if (length < 4 || value.charAt(0) != '[' || value.charAt(length - 1) != ']') {
+            return false;
+        }
+
+        char quote = value.charAt(1);
+        if ((quote != '\'' && quote != '"') || value.charAt(length - 2) != quote) {
+            return false;
+        }
+
+        int end = length - 2;
+        int i = 2;
+        while (i < end) {
+            char c = value.charAt(i);
+            if (c == quote || c == '\n' || c == '\r') {
+                return false;
+            }
+            if (c == '\\') {
+                int escapeLength = kqlEscapeLength(value, i, end);
+                if (escapeLength < 0) {
+                    return false;
+                }
+                i += escapeLength;
+            } else {
+                i++;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Returns the length of the KQL escape sequence starting at the backslash at {@code start}, or -1 if it is not a
+     * valid escape within {@code [start, end)}. Supported: {@code \\ \' \" \a \b \f \n \r \t \v}, {@code \xHH},
+     * {@code \}{@code uHHHH}, {@code \UHHHHHHHH} and octal {@code \O}, {@code \OO}, {@code \OOO} (three digits only when the
+     * first is 0-3).
+     */
+    private static int kqlEscapeLength(String value, int start, int end) {
+        if (start + 1 >= end) {
+            return -1;
+        }
+        char c = value.charAt(start + 1);
+        switch (c) {
+            case '\\':
+            case '\'':
+            case '"':
+            case 'a':
+            case 'b':
+            case 'f':
+            case 'n':
+            case 'r':
+            case 't':
+            case 'v':
+                return 2;
+            case 'x':
+                return hexDigitsLength(value, start + 2, end, 2);
+            case 'u':
+                return hexDigitsLength(value, start + 2, end, 4);
+            case 'U':
+                return hexDigitsLength(value, start + 2, end, 8);
+            default:
+                if (!isOctalDigit(c)) {
+                    return -1;
+                }
+                if (start + 2 >= end || !isOctalDigit(value.charAt(start + 2))) {
+                    return 2;
+                }
+                return start + 3 < end && isOctalDigit(value.charAt(start + 3)) && c <= '3' ? 4 : 3;
+        }
+    }
+
+    private static int hexDigitsLength(String value, int start, int end, int digits) {
+        if (start + digits > end) {
+            return -1;
+        }
+        for (int k = start; k < start + digits; k++) {
+            if ("0123456789abcdefABCDEF".indexOf(value.charAt(k)) < 0) {
+                return -1;
+            }
+        }
+        return digits + 2;
+    }
+
+    private static boolean isOctalDigit(char c) {
+        return c >= '0' && c <= '7';
     }
 
     /**
