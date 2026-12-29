@@ -33,12 +33,14 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.future.future
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.PipedInputStream
@@ -47,7 +49,15 @@ import java.time.Clock
 import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.GZIPOutputStream
+
+// An upload holds an IO thread while it waits for compressed data, and a
+// compressor holds its thread while it waits for the upload to read. Any shared
+// or capped pool can run out of threads, so every compressor gets its own: with
+// no limit, kotlinx returns its unbounded blocking-IO scheduler.
+private val compressionDispatcher =
+    Dispatchers.IO.limitedParallelism(Int.MAX_VALUE)
 
 /** Represents an abstract base class for uploaders to storage containers. */
 abstract class ContainerUploaderBase(
@@ -116,56 +126,68 @@ abstract class ContainerUploaderBase(
             )
         }
 
-        // Compress stream if needed (for non-binary, non-compressed formats)
-        val preparedStream =
-            if (local.shouldCompress) {
-                logger.debug(
-                    "Auto-compressing stream for {} (format: {}, original compression: {})",
-                    name,
-                    local.format,
-                    local.compressionType,
-                )
-                val compressResult = compressStreamWithPipe(originalStream)
-                logger.debug(
-                    "Compression started for {} using streaming approach (original={} bytes)",
-                    name,
-                    availableSize,
-                )
-                PreparedUploadStream(
-                    stream = compressResult.stream,
-                    compressionType = CompressionType.GZIP,
-                    compressionJob = compressResult.compressionJob,
-                )
-            } else {
-                PreparedUploadStream(
-                    stream = originalStream,
-                    compressionType = local.compressionType,
-                    compressionJob = null,
-                )
-            }
-
-        // Upload with retry policy and container cycling
-        return try {
-            uploadWithRetries(
-                local = local,
-                name = name,
-                stream = preparedStream.stream,
-                containers = containers,
-                effectiveCompressionType =
-                preparedStream.compressionType,
-            )
-                .also {
-                    // Ensure compression job completes successfully
-                    preparedStream.compressionJob?.await()
+        // Compression writes to a pipe that the upload reads, so both run in
+        // this scope; compressing first would block once the pipe is full.
+        return coroutineScope {
+            // Compress stream if needed (for non-binary, non-compressed formats)
+            val preparedStream =
+                if (local.shouldCompress) {
                     logger.debug(
-                        "Compression job completed successfully for {}",
+                        "Auto-compressing stream for {} (format: {}, original compression: {})",
                         name,
+                        local.format,
+                        local.compressionType,
+                    )
+                    val compressResult =
+                        compressStreamWithPipe(originalStream)
+                    logger.debug(
+                        "Compression started for {} using streaming approach (original={} bytes)",
+                        name,
+                        availableSize,
+                    )
+                    PreparedUploadStream(
+                        stream = compressResult.stream,
+                        compressionType = CompressionType.GZIP,
+                        compressionJob = compressResult.compressionJob,
+                    )
+                } else {
+                    PreparedUploadStream(
+                        stream = originalStream,
+                        compressionType = local.compressionType,
+                        compressionJob = null,
                     )
                 }
-        } catch (e: Exception) {
-            // Cancel compression job if upload fails
-            preparedStream.compressionJob?.cancel()
-            throw e
+
+            // Upload with retry policy and container cycling
+            try {
+                uploadWithRetries(
+                    local = local,
+                    name = name,
+                    stream = preparedStream.stream,
+                    containers = containers,
+                    effectiveCompressionType =
+                    preparedStream.compressionType,
+                )
+                    .also {
+                        // Ensure compression job completes successfully
+                        preparedStream.compressionJob?.await()
+                        logger.debug(
+                            "Compression job completed successfully for {}",
+                            name,
+                        )
+                    }
+            } catch (e: Throwable) {
+                // Stop compression, which cancel() alone cannot do while it is
+                // blocked: closing the pipe ends a write to a full pipe, and
+                // closing the source ends a read on streams that support it
+                // (compression closes the source when it ends anyway).
+                preparedStream.compressionJob?.let { job ->
+                    job.cancel()
+                    runCatching { preparedStream.stream.close() }
+                    runCatching { originalStream.close() }
+                }
+                throw e
+            }
         }
     }
 
@@ -178,82 +200,126 @@ abstract class ContainerUploaderBase(
      * from the other end of the pipe, allowing the uploader to stream
      * compressed bytes directly into storage.
      */
-    private suspend fun compressStreamWithPipe(
+    private fun CoroutineScope.compressStreamWithPipe(
         inputStream: InputStream,
     ): CompressedStreamResult =
-        withContext(Dispatchers.IO) {
-            try {
-                // Create piped streams with 1MB buffer to handle backpressure
-                val pipeSize = STREAM_PIPE_BUFFER_SIZE_BYTES
-                val pipedInputStream = PipedInputStream(pipeSize)
-                val pipedOutputStream = PipedOutputStream(pipedInputStream)
+        try {
+            // Create piped streams with 1MB buffer to handle backpressure
+            val pipeSize = STREAM_PIPE_BUFFER_SIZE_BYTES
+            val pipedInputStream = PipedInputStream(pipeSize)
+            val pipedOutputStream = PipedOutputStream(pipedInputStream)
 
-                logger.debug(
-                    "Starting streaming GZIP compression with pipe buffer size: {} bytes",
-                    pipeSize,
-                )
+            logger.debug(
+                "Starting streaming GZIP compression with pipe buffer size: {} bytes",
+                pipeSize,
+            )
 
-                // Start compression in background coroutine
-                val compressionJob =
-                    async(Dispatchers.IO) {
-                        try {
-                            GZIPOutputStream(
-                                pipedOutputStream,
-                                STREAM_COMPRESSION_BUFFER_SIZE_BYTES,
-                            )
-                                .use { gzipStream ->
-                                    inputStream.use { input ->
-                                        input.copyTo(
-                                            gzipStream,
-                                            bufferSize =
-                                            STREAM_COMPRESSION_BUFFER_SIZE_BYTES,
-                                        )
-                                    }
+            // Start compression in background coroutine
+            val compressionJob =
+                async(compressionDispatcher) {
+                    try {
+                        GZIPOutputStream(
+                            pipedOutputStream,
+                            STREAM_COMPRESSION_BUFFER_SIZE_BYTES,
+                        )
+                            .use { gzipStream ->
+                                inputStream.use { input ->
+                                    input.copyTo(
+                                        gzipStream,
+                                        bufferSize =
+                                        STREAM_COMPRESSION_BUFFER_SIZE_BYTES,
+                                    )
                                 }
-                        } catch (e: IOException) {
-                            logger.error(
-                                "Streaming GZIP compression failed: {}",
-                                SasRedactor.redact(e.message),
-                            )
-                            // Close output pipe to signal error to reader
-                            try {
-                                pipedOutputStream.close()
-                            } catch (_: Exception) {
-                                // Ignore close errors during cleanup
                             }
-                            throw CompressionException(
-                                "Failed to compress stream using streaming GZIP",
-                                e,
-                            )
-                        } catch (e: OutOfMemoryError) {
-                            logger.error(
-                                "Streaming GZIP compression failed due to memory constraints: {}",
-                                SasRedactor.redact(e.message),
-                            )
-                            try {
-                                pipedOutputStream.close()
-                            } catch (_: Exception) {
-                                // Ignore close errors during cleanup
-                            }
-                            throw CompressionException(
-                                "Insufficient memory for streaming compression",
-                                e,
-                            )
+                    } catch (e: IOException) {
+                        // The upload failed and closed the pipe.
+                        ensureActive()
+                        logger.error(
+                            "Streaming GZIP compression failed: {}",
+                            SasRedactor.redact(e.message),
+                        )
+                        // Close output pipe to signal error to reader
+                        try {
+                            pipedOutputStream.close()
+                        } catch (_: Exception) {
+                            // Ignore close errors during cleanup
                         }
+                        throw CompressionException(
+                            "Failed to compress stream using streaming GZIP",
+                            e,
+                        )
+                    } catch (e: OutOfMemoryError) {
+                        logger.error(
+                            "Streaming GZIP compression failed due to memory constraints: {}",
+                            SasRedactor.redact(e.message),
+                        )
+                        try {
+                            pipedOutputStream.close()
+                        } catch (_: Exception) {
+                            // Ignore close errors during cleanup
+                        }
+                        throw CompressionException(
+                            "Insufficient memory for streaming compression",
+                            e,
+                        )
                     }
+                }
 
-                CompressedStreamResult(pipedInputStream, compressionJob)
-            } catch (e: IOException) {
-                logger.error(
-                    "Failed to setup compression pipes: {}",
-                    SasRedactor.redact(e.message),
-                )
-                throw CompressionException(
-                    "Failed to initialize streaming compression",
-                    e,
-                )
+            CompressedStreamResult(pipedInputStream, compressionJob)
+        } catch (e: IOException) {
+            logger.error(
+                "Failed to setup compression pipes: {}",
+                SasRedactor.redact(e.message),
+            )
+            throw CompressionException(
+                "Failed to initialize streaming compression",
+                e,
+            )
+        }
+
+    /**
+     * The stream as seen by one upload attempt. [retire] succeeds only if the
+     * attempt never started reading, and afterwards it cannot read, so a late
+     * read from a failed attempt cannot take data from the next one.
+     */
+    internal class AttemptStream(stream: InputStream) :
+        FilterInputStream(stream) {
+        private val state = AtomicInteger(UNTOUCHED)
+
+        private fun startRead() {
+            state.compareAndSet(UNTOUCHED, READING)
+            if (state.get() == RETIRED) {
+                throw IOException("Upload attempt was abandoned")
             }
         }
+
+        override fun read(): Int {
+            startRead()
+            return super.read()
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            startRead()
+            return super.read(b, off, len)
+        }
+
+        override fun skip(n: Long): Long {
+            startRead()
+            return super.skip(n)
+        }
+
+        override fun close() {
+            if (state.get() != RETIRED) super.close()
+        }
+
+        fun retire(): Boolean = state.compareAndSet(UNTOUCHED, RETIRED)
+
+        private companion object {
+            const val UNTOUCHED = 0
+            const val READING = 1
+            const val RETIRED = 2
+        }
+    }
 
     /** Helper class to hold compressed stream and its completion job */
     private data class CompressedStreamResult(
@@ -302,6 +368,7 @@ abstract class ContainerUploaderBase(
         var lastException: Exception?
 
         while (true) {
+            val attemptStream = AttemptStream(stream)
             try {
                 val container = containers[containerIndex]
 
@@ -318,7 +385,7 @@ abstract class ContainerUploaderBase(
                 val blobUrl =
                     uploadToContainer(
                         name = name,
-                        stream = stream,
+                        stream = attemptStream,
                         container = container,
                         maxConcurrency = effectiveMaxConcurrency,
                     )
@@ -370,6 +437,16 @@ abstract class ContainerUploaderBase(
                     )
                     throw IngestException(
                         "Upload failed after $retryNumber attempts to ${containers.size} container(s)",
+                        isPermanent = false,
+                        cause = lastException,
+                    )
+                }
+
+                // A new attempt would read the stream from where this one
+                // stopped and upload only the rest of the data.
+                if (!attemptStream.retire()) {
+                    throw IngestException(
+                        "Upload failed after it started reading the data, so it was not retried with the same stream. Retry with a new source.",
                         isPermanent = false,
                         cause = lastException,
                     )

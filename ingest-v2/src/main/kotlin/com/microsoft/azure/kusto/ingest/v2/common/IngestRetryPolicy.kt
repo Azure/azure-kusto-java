@@ -12,8 +12,9 @@ data class Retry(val shouldRetry: Boolean, val interval: Duration)
 interface IngestRetryPolicy {
     /**
      * Determines whether the operation should be retried based on the
-     * retryNumber. Returns a RetryDecision indicating whether to retry and the
-     * duration of the retry interval.
+     * retryNumber. Returns a `Retry` indicating whether to retry and the
+     * duration of the retry interval. `retryNumber` counts from 1 (the first
+     * retry, not the first attempt).
      */
     fun moveNext(retryNumber: UInt): Retry
 }
@@ -44,6 +45,10 @@ class SimpleRetryPolicy(
     }
 }
 
+/**
+ * Retries once per interval: retry number n (counted from 1) waits
+ * `intervalDurations[n - 1]`.
+ */
 class CustomRetryPolicy(intervalDurations: Array<Duration>? = null) :
     IngestRetryPolicy {
     private val intervalDurations: Array<Duration> =
@@ -57,10 +62,10 @@ class CustomRetryPolicy(intervalDurations: Array<Duration>? = null) :
         get() = intervalDurations.toList()
 
     override fun moveNext(retryNumber: UInt): Retry {
-        val idx = retryNumber.toInt()
-        if (idx >= intervalDurations.size) {
+        require(retryNumber > 0u) { "retryNumber must be positive" }
+        if (retryNumber > intervalDurations.size.toUInt()) {
             return Retry(false, Duration.ZERO)
         }
-        return Retry(true, intervalDurations[idx])
+        return Retry(true, intervalDurations[(retryNumber - 1u).toInt()])
     }
 }

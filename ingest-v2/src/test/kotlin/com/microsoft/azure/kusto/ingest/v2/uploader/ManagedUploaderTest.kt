@@ -2,31 +2,47 @@
 // Licensed under the MIT License.
 package com.microsoft.azure.kusto.ingest.v2.uploader
 
+import com.microsoft.azure.kusto.ingest.v2.STREAM_PIPE_BUFFER_SIZE_BYTES
 import com.microsoft.azure.kusto.ingest.v2.common.CachedConfigurationData
 import com.microsoft.azure.kusto.ingest.v2.common.ConfigurationCache
+import com.microsoft.azure.kusto.ingest.v2.common.CustomRetryPolicy
+import com.microsoft.azure.kusto.ingest.v2.common.IngestRetryPolicy
+import com.microsoft.azure.kusto.ingest.v2.common.SimpleRetryPolicy
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
 import com.microsoft.azure.kusto.ingest.v2.common.serialization.OffsetDateTimeSerializer
 import com.microsoft.azure.kusto.ingest.v2.models.ConfigurationResponse
 import com.microsoft.azure.kusto.ingest.v2.models.ContainerInfo
 import com.microsoft.azure.kusto.ingest.v2.models.ContainerSettings
+import com.microsoft.azure.kusto.ingest.v2.models.Format
 import com.microsoft.azure.kusto.ingest.v2.models.IngestionSettings
+import com.microsoft.azure.kusto.ingest.v2.source.CompressionType
+import com.microsoft.azure.kusto.ingest.v2.source.StreamSource
+import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.modules.SerializersModule
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.CsvSource
+import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.io.InputStream
+import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Paths
 import java.time.Duration
 import java.time.OffsetDateTime
+import java.util.concurrent.CountDownLatch
+import kotlin.random.Random
 
 class ManagedUploaderTest {
 
@@ -304,6 +320,197 @@ class ManagedUploaderTest {
             )
             assertTrue(it.uploadMethod == UploadMethod.STORAGE)
         }
+    }
+
+    // ===== Upload retries =====
+
+    /** Fake blob endpoint: answers [statuses] in order, records body sizes. */
+    private fun <T> withBlobServer(
+        vararg statuses: Int,
+        block: suspend (path: String, bodySizes: List<Int>) -> T,
+    ): T = runBlocking {
+        val bodySizes = mutableListOf<Int>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            bodySizes.add(exchange.requestBody.readAllBytes().size)
+            exchange.responseHeaders.add("ETag", "\"x\"")
+            exchange.sendResponseHeaders(statuses[bodySizes.size - 1], -1)
+            exchange.close()
+        }
+        server.start()
+        try {
+            block(
+                "http://127.0.0.1:${server.address.port}/account/container?sv=x",
+                bodySizes,
+            )
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    private fun uploader(
+        containers: List<ContainerInfo>,
+        singleInterval: Boolean = false,
+        policy: IngestRetryPolicy? = null,
+    ) =
+        ManagedUploaderBuilder.create()
+            .withConfigurationCache(
+                buildCache(containers, null, "Storage"),
+            )
+            .withRetryPolicy(
+                policy
+                    ?: if (singleInterval) {
+                        CustomRetryPolicy(
+                            arrayOf(Duration.ZERO),
+                        )
+                    } else {
+                        SimpleRetryPolicy(Duration.ZERO, 3)
+                    },
+            )
+            .build()
+
+    private fun csvSource(compression: CompressionType) =
+        StreamSource(
+            ByteArrayInputStream(ByteArray(1000) { 'a'.code.toByte() }),
+            Format.csv,
+            compression,
+        )
+
+    @ParameterizedTest(name = "compression={0}, singleInterval={1}")
+    @CsvSource("GZIP,false", "GZIP,true", "NONE,false")
+    fun upload_notRetriedAfterStreamWasRead(
+        compression: CompressionType,
+        singleInterval: Boolean,
+    ) =
+        // The first upload fails after the data was sent; a retry with the
+        // same stream would upload only what is left (here: nothing).
+        withBlobServer(409, 201) { path, bodySizes ->
+            val uploader =
+                uploader(
+                    listOf(ContainerInfo(path = path)),
+                    singleInterval,
+                )
+            assertThrows<IngestException> {
+                uploader.uploadAsync(csvSource(compression))
+            }
+            assertEquals(1, bodySizes.size, "uploads: $bodySizes")
+        }
+
+    @Test
+    fun upload_retriedWhenFailedAttemptReadNothing() =
+        // The first container's URL is malformed, so that attempt fails
+        // before it reads the stream; the retry uploads all of it.
+        withBlobServer(201) { path, bodySizes ->
+            val uploader =
+                uploader(
+                    listOf(
+                        ContainerInfo(path = "not a url?sv=x"),
+                        ContainerInfo(path = path),
+                    ),
+                )
+            uploader.uploadAsync(csvSource(CompressionType.GZIP))
+            assertEquals(listOf(1000), bodySizes)
+        }
+
+    /** CSV that gzip cannot shrink below the 1 MiB compression pipe. */
+    private fun largeCsvSource() =
+        StreamSource(
+            ByteArrayInputStream(
+                ByteArray(3 * 1024 * 1024).also {
+                    Random(1).nextBytes(it)
+                },
+            ),
+            Format.csv,
+        )
+
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    fun upload_compressedDataLargerThanThePipe() =
+        withBlobServer(201) { path, bodySizes ->
+            uploader(listOf(ContainerInfo(path = path)))
+                .uploadAsync(largeCsvSource())
+            assertTrue(
+                bodySizes.single() > STREAM_PIPE_BUFFER_SIZE_BYTES,
+                "uploads: $bodySizes",
+            )
+        }
+
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    fun upload_failureStopsCompressionWaitingOnAFullPipe() {
+        // No attempt reads the pipe, so compression blocks once it is full.
+        val uploader = uploader(listOf(ContainerInfo(path = "not a url?sv=x")))
+        assertThrows<IngestException> {
+            runBlocking { uploader.uploadAsync(largeCsvSource()) }
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    fun upload_errorStopsCompressionWaitingOnAFullPipe() {
+        val failing =
+            object : IngestRetryPolicy {
+                override fun moveNext(retryNumber: UInt) =
+                    throw AssertionError("policy failed")
+            }
+        val uploader =
+            uploader(
+                listOf(ContainerInfo(path = "not a url?sv=x")),
+                policy = failing,
+            )
+        assertThrows<AssertionError> {
+            runBlocking { uploader.uploadAsync(largeCsvSource()) }
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    fun upload_failureStopsCompressionWaitingOnTheSource() {
+        // Gives a few bytes, then blocks until it is closed.
+        val closed = CountDownLatch(1)
+        val stalled =
+            object : InputStream() {
+                private var sent = false
+
+                override fun available() = if (sent) 0 else 4
+
+                override fun read(): Int = throw IOException("unused")
+
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (!sent) {
+                        sent = true
+                        "a,b\n".toByteArray().copyInto(b, off)
+                        return 4
+                    }
+                    closed.await()
+                    throw IOException("Stream closed")
+                }
+
+                override fun close() = closed.countDown()
+            }
+        val uploader = uploader(listOf(ContainerInfo(path = "not a url?sv=x")))
+        assertThrows<IngestException> {
+            runBlocking {
+                uploader.uploadAsync(StreamSource(stalled, Format.csv))
+            }
+        }
+    }
+
+    @Test
+    fun attemptStream_retiresOnlyWhenUntouched() {
+        val untouched =
+            ContainerUploaderBase.AttemptStream(
+                ByteArrayInputStream(ByteArray(4)),
+            )
+        assertTrue(untouched.retire())
+        assertThrows<IOException> { untouched.read() }
+
+        val read =
+            ContainerUploaderBase.AttemptStream(
+                ByteArrayInputStream(ByteArray(4)),
+            )
+        read.read(ByteArray(2), 0, 2)
+        assertFalse(read.retire())
     }
 
     // ===== Helper methods =====

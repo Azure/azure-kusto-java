@@ -2,12 +2,15 @@ package com.microsoft.azure.kusto.data.auth.endpoints;
 
 import java.lang.invoke.MethodHandles;
 import java.net.URI;
+import java.net.MalformedURLException;
 import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.function.Predicate;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -26,6 +29,7 @@ public class KustoTrustedEndpoints {
     private static final Logger log = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
 
     public static boolean enableWellKnownKustoEndpointsValidation = true;
+    private static final Pattern BARE_HOST = Pattern.compile("([A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*)(?::[0-9]{1,5})?");
     private static final Map<String, FastSuffixMatcher> matchers;
     private static FastSuffixMatcher additionalMatcher;
     private static Predicate<String> overrideMatcher; // We could unify this with matchers, but separating makes debugging easier
@@ -60,6 +64,12 @@ public class KustoTrustedEndpoints {
      * @throws KustoClientInvalidConnectionStringException - Endpoint is not a trusted Kusto endpoint
      */
     public static void validateTrustedEndpoint(String uri, String loginEndpoint) throws KustoClientInvalidConnectionStringException {
+        Ensure.argIsNotNull(uri, "uri");
+        String bareHost = getBareHost(uri);
+        if (bareHost != null) {
+            validateHostnameIsTrusted(bareHost, loginEndpoint);
+            return;
+        }
         try {
             validateTrustedEndpoint(new URI(uri), loginEndpoint);
         } catch (URISyntaxException ex) {
@@ -76,9 +86,24 @@ public class KustoTrustedEndpoints {
     public static void validateTrustedEndpoint(String uri) throws KustoClientInvalidConnectionStringException {
         try {
             // TODO: if this method will be used, replace the sync retrieveCloudInfoForCluster with the async one
-            validateTrustedEndpoint(new URI(uri), CloudInfo.retrieveCloudInfoForCluster(uri).getLoginEndpoint());
+            String host = getTrustHost(new URI(uri));
+            validateHostnameIsTrusted(host, CloudInfo.retrieveCloudInfoForCluster(uri).getLoginEndpoint());
         } catch (URISyntaxException ex) {
             throw new KustoClientInvalidConnectionStringException(ex);
+        }
+    }
+
+    /**
+     * Validate that the endpoint has an unambiguous host before sending a request.
+     *
+     * @param uri Kusto endpoint URI
+     * @throws KustoClientInvalidConnectionStringException - Endpoint has no valid host
+     */
+    public static void validateEndpointHost(String uri) throws KustoClientInvalidConnectionStringException {
+        try {
+            requireHost(new URI(uri));
+        } catch (URISyntaxException ex) {
+            throw new KustoClientInvalidConnectionStringException(uri, ex.getMessage(), ex);
         }
     }
 
@@ -90,10 +115,107 @@ public class KustoTrustedEndpoints {
      * @throws KustoClientInvalidConnectionStringException - Endpoint is not a trusted Kusto endpoint
      */
     public static void validateTrustedEndpoint(URI uri, String loginEndpoint) throws KustoClientInvalidConnectionStringException {
+        validateHostnameIsTrusted(getTrustHost(uri), loginEndpoint);
+    }
+
+    private static String getTrustHost(URI uri) {
         Ensure.argIsNotNull(uri, "uri");
-        String host = uri.getHost();
-        // Check that target hostname is trusted and can accept security token
-        validateHostnameIsTrusted(host != null ? host : uri.toString(), loginEndpoint);
+        String bareHost = getBareHost(uri.toString());
+        return bareHost != null ? bareHost : requireHost(uri);
+    }
+
+    // Public trust checks historically accepted a bare "host" or "host:port" without a scheme.
+    private static String getBareHost(String value) {
+        Matcher matcher = BARE_HOST.matcher(value);
+        if (!matcher.matches()) {
+            return null;
+        }
+        String host = matcher.group(1);
+        if (isMalformedNumericAddress(host)) {
+            throw new KustoClientInvalidConnectionStringException("Kusto endpoint URI must contain a valid, unambiguous hostname.");
+        }
+        return host;
+    }
+
+    private static String requireHost(URI uri) {
+        Ensure.argIsNotNull(uri, "uri");
+        // HTTP clients disagree on authorities with user info, so the validated host might not be the one contacted.
+        String rawAuthority = uri.getRawAuthority();
+        if (!uri.isAbsolute() || (rawAuthority != null && rawAuthority.contains("@"))) {
+            throw new KustoClientInvalidConnectionStringException("Kusto endpoint URI must contain a valid, unambiguous hostname.");
+        }
+        String uriHost = uri.getHost();
+        String requestHost;
+        try {
+            // Match java.net.URL, which Azure Core uses to interpret the request authority.
+            requestHost = uri.toURL().getHost();
+        } catch (MalformedURLException ex) {
+            throw new KustoClientInvalidConnectionStringException(uri.toString(), "Kusto endpoint URI must contain a valid hostname.", ex);
+        }
+
+        if (uriHost == null) {
+            String authorityHost = getUnderscoreHost(uri);
+            if (authorityHost == null || !authorityHost.equalsIgnoreCase(requestHost)) {
+                throw new KustoClientInvalidConnectionStringException("Kusto endpoint URI must contain a valid, unambiguous hostname.");
+            }
+            requestHost = authorityHost;
+        } else if (requestHost == null || !uriHost.equalsIgnoreCase(requestHost)) {
+            throw new KustoClientInvalidConnectionStringException("Kusto endpoint URI must contain a valid, unambiguous hostname.");
+        }
+
+        if (requestHost == null || requestHost.isEmpty() || isMalformedNumericAddress(requestHost)) {
+            throw new KustoClientInvalidConnectionStringException("Kusto endpoint URI must contain a valid, unambiguous hostname.");
+        }
+        return requestHost;
+    }
+
+    private static String getUnderscoreHost(URI uri) {
+        String authority = uri.getRawAuthority();
+        if (authority == null) {
+            return null;
+        }
+
+        int userInfoEnd = authority.lastIndexOf('@');
+        String hostPort = userInfoEnd >= 0 ? authority.substring(userInfoEnd + 1) : authority;
+        int colon = hostPort.lastIndexOf(':');
+        if (colon >= 0) {
+            if (colon != hostPort.indexOf(':') || !hostPort.substring(colon + 1).matches("[0-9]+")) {
+                return null;
+            }
+            hostPort = hostPort.substring(0, colon);
+        }
+
+        if (!hostPort.contains("_") || !hostPort.matches("[A-Za-z0-9_.-]+")) {
+            return null;
+        }
+
+        for (String label : hostPort.split("\\.", -1)) {
+            if (label.isEmpty() || label.length() > 63 || label.startsWith("-") || label.endsWith("-")) {
+                return null;
+            }
+        }
+        return hostPort;
+    }
+
+    private static boolean isMalformedNumericAddress(String host) {
+        if (!host.matches("[0-9.]+")) {
+            return false;
+        }
+
+        String[] octets = host.split("\\.", -1);
+        if (octets.length != 4) {
+            return true;
+        }
+        for (String octet : octets) {
+            try {
+                if (octet.isEmpty() || Integer.parseInt(octet) > 255) {
+                    return true;
+                }
+            } catch (NumberFormatException ex) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

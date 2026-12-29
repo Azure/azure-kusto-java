@@ -19,33 +19,60 @@ import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.request.header
 import io.ktor.http.ContentType
 import io.ktor.serialization.kotlinx.json.json
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.modules.SerializersModule
 import org.slf4j.LoggerFactory
 import java.time.OffsetDateTime
 import java.util.UUID
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+/**
+ * Put in the coroutine context of an API call to record a failure to get a
+ * token, which happens before the request itself is sent.
+ */
+internal class TokenFailureMarker : AbstractCoroutineContextElement(Key) {
+    @Volatile var error: Throwable? = null
+
+    companion object Key : CoroutineContext.Key<TokenFailureMarker>
+}
+
+private suspend fun <T> markingTokenFailure(block: suspend () -> T): T =
+    try {
+        block()
+    } catch (e: Throwable) {
+        currentCoroutineContext()[TokenFailureMarker]?.error = e
+        throw e
+    }
+
 open class KustoBaseApiClient(
-    open val dmUrl: String,
+    dmUrl: String,
     open val tokenCredential: TokenCredential,
-    open val skipSecurityChecks: Boolean = false,
+    skipSecurityChecks: Boolean = false,
     open val clientDetails: ClientDetails,
     open val clientRequestIdPrefix: String = "KIC.execute",
     open val s2sTokenProvider: (suspend () -> S2SToken)? = null,
     open val s2sFabricPrivateLinkAccessContext: String? = null,
 ) {
+    private val endpointUrlForValidation = dmUrl
+    private val skipSecurityChecksForValidation = skipSecurityChecks
+
+    open val dmUrl: String = dmUrl
+    open val skipSecurityChecks: Boolean = skipSecurityChecks
+
     private val logger = LoggerFactory.getLogger(KustoBaseApiClient::class.java)
 
     init {
-        // Validate endpoint is trusted unless security checks are skipped
-        // Note: dmUrl might be empty/null in some test scenarios (e.g., mocked clients)
-        // The null check is required for Java interop - Java callers can pass null despite Kotlin's
-        // non-null type
-        if (!skipSecurityChecks && dmUrl != null && dmUrl.isNotBlank()) {
-            KustoTrustedEndpoints.validateTrustedEndpoint(dmUrl)
+        // Always validate the request host. Skip only the trust policy.
+        if (endpointUrlForValidation.isNotBlank()) {
+            KustoTrustedEndpoints.validateEndpoint(
+                endpointUrlForValidation,
+                skipSecurityChecksForValidation,
+            )
         }
     }
 
@@ -56,7 +83,7 @@ open class KustoBaseApiClient(
     val engineUrl: String
         get() = IngestClientBase.getQueryEndpoint(dmUrl) ?: dmUrl
 
-    val api: DefaultApi by lazy {
+    open val api: DefaultApi by lazy {
         DefaultApi(baseUrl = dmUrl, httpClientConfig = setupConfig)
     }
 
@@ -123,7 +150,7 @@ open class KustoBaseApiClient(
                     // Always null so refreshTokens is always called
                     null
                 }
-                refreshTokens { getBearerToken(trc) }
+                refreshTokens { markingTokenFailure { getBearerToken(trc) } }
             }
         }
 
@@ -136,7 +163,9 @@ open class KustoBaseApiClient(
                     onRequest { request, _ ->
                         try {
                             // Get S2S token
-                            val s2sToken = provider()
+                            val s2sToken = markingTokenFailure {
+                                provider()
+                            }
                             request.headers.append(
                                 HEADER_MS_S2S_ACTOR_AUTHORIZATION,
                                 s2sToken.toHeaderValue(),
