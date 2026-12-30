@@ -79,7 +79,7 @@ class ClientImpl extends BaseClient {
         String clusterURL = UriUtils.createClusterURLFrom(originalClusterUri);
         csb.setClusterUrl(clusterURL);
         clusterUrl = csb.getClusterUrl();
-        aadAuthenticationHelper = clusterUrl.toLowerCase().startsWith(CloudInfo.LOCALHOST) ? null : TokenProviderFactory.createTokenProvider(csb, httpClient);
+        aadAuthenticationHelper = isPlainHttpLocalhost(clusterUrl) ? null : TokenProviderFactory.createTokenProvider(csb, httpClient);
         clientDetails = new ClientDetails(csb.getApplicationNameForTracing(), csb.getUserNameForTracing(), csb.getClientVersionForTracing());
         defaultDatabaseName = csb.getInitialCatalog();
     }
@@ -261,6 +261,16 @@ class ClientImpl extends BaseClient {
                     .doOnSuccess(ignored -> endpointValidated = true)
                     .then();
         });
+    }
+
+    // Only the exact host: a prefix match would also cover remote hosts such as localhost.example.com
+    private static boolean isPlainHttpLocalhost(String clusterUrl) {
+        try {
+            URL url = new URL(clusterUrl);
+            return "http".equalsIgnoreCase(url.getProtocol()) && "localhost".equalsIgnoreCase(url.getHost());
+        } catch (MalformedURLException e) {
+            return false;
+        }
     }
 
     private static void validateSecureChannelForCredentials(String clusterUrl) {

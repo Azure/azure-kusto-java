@@ -21,6 +21,7 @@ import com.azure.core.util.Context;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.microsoft.azure.kusto.data.auth.endpoints.KustoTrustedEndpoints;
+import com.microsoft.azure.kusto.data.exceptions.DataClientException;
 import com.microsoft.azure.kusto.data.exceptions.DataServiceException;
 import com.microsoft.azure.kusto.data.exceptions.DataWebException;
 import com.microsoft.azure.kusto.data.exceptions.ExceptionUtils;
@@ -89,8 +90,9 @@ public abstract class BaseClient implements Client, StreamingClient {
                 .onErrorMap(IOException.class, e -> new DataServiceException(request.getUrl().toString(),
                         "postToStreamingOutput failed to get or decompress response stream", e, false))
                 .onErrorMap(UncheckedIOException.class, e -> ExceptionUtils.createExceptionOnPost(e, request.getUrl(), "streaming async"))
-                .onErrorMap(Exception.class,
-                        e -> createExceptionFromResponse(request.getUrl().toString(), state.getHttpResponse(), e, state.getErrorFromResponse()))
+                // Client-side failures (e.g. an untrusted redirect target) are permanent; keep them rather than reporting a service error
+                .onErrorMap(e -> e instanceof Exception && !(e instanceof DataClientException),
+                        e -> createExceptionFromResponse(request.getUrl().toString(), state.getHttpResponse(), (Exception) e, state.getErrorFromResponse()))
                 .doFinally(ignored -> closeResourcesIfNeeded(state.isReturnInputStream(), state.getHttpResponse()));
     }
 

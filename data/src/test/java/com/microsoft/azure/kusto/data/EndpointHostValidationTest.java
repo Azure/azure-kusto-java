@@ -268,10 +268,39 @@ public class EndpointHostValidationTest {
 
         Exception ex = runStreamingQueryWithRedirects("https://trusted" + UUID.randomUUID().toString().replace("-", "") + ".kusto.windows.net", server);
 
-        Assertions.assertTrue(hasCause(ex, KustoClientInvalidConnectionStringException.class),
+        Assertions.assertTrue(ex instanceof KustoClientInvalidConnectionStringException,
                 "query should fail with KustoClientInvalidConnectionStringException, got: " + ex);
         Assertions.assertTrue(server.requests.stream().noneMatch(r -> r.url.contains(untrustedHost)),
                 "no request may reach the untrusted host, got: " + describe(server));
+    }
+
+    @Test
+    @DisplayName("A remote host whose name starts with 'localhost' keeps its credentials, so plain http:// is rejected")
+    void httpLocalhostPrefixedRemoteHost_credentialsKept_rejected() throws URISyntaxException {
+        KustoTrustedEndpoints.enableWellKnownKustoEndpointsValidation = false;
+        RecordingHttpClient server = new RecordingHttpClient();
+        List<String> tokenScopes = new CopyOnWriteArrayList<>();
+
+        Exception ex = runOperation("query", "http://localhost.example.com:8080", server, tokenScopes);
+
+        Assertions.assertTrue(hasCause(ex, KustoClientInvalidConnectionStringException.class),
+                "query should fail with KustoClientInvalidConnectionStringException, got: " + ex);
+        Assertions.assertTrue(tokenScopes.isEmpty(), "no token may be requested, got scopes: " + tokenScopes);
+        Assertions.assertTrue(server.requests.isEmpty(), "no request may be sent, got: " + describe(server));
+    }
+
+    @Test
+    @DisplayName("Control: http://localhost still runs without credentials")
+    void httpLocalhost_unauthenticatedQuerySent() throws URISyntaxException {
+        RecordingHttpClient server = new RecordingHttpClient();
+        List<String> tokenScopes = new CopyOnWriteArrayList<>();
+
+        runOperation("query", "http://localhost:8080", server, tokenScopes);
+
+        Assertions.assertTrue(tokenScopes.isEmpty(), "no token may be requested, got scopes: " + tokenScopes);
+        Assertions.assertTrue(server.requests.stream()
+                .anyMatch(r -> r.method == HttpMethod.POST && r.url.startsWith("http://localhost:8080/") && r.authorization == null),
+                "expected an unauthenticated query to localhost, got: " + describe(server));
     }
 
     @Test
