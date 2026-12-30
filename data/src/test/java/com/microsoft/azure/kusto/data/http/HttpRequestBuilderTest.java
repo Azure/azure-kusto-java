@@ -19,7 +19,8 @@ public class HttpRequestBuilderTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"http://localhost:8080/v2/rest/query", "http://127.0.0.1:8080/v2/rest/query", "http://127.10.20.30/v2/rest/query"})
+    @ValueSource(strings = {"http://localhost:8080/v2/rest/query", "http://LocalHost:8080/v2/rest/query", "http://127.0.0.1:8080/v2/rest/query",
+            "http://127.10.20.30/v2/rest/query"})
     @DisplayName("Loopback hosts may receive a bearer token over http://")
     void loopbackHttpWithAuthorization_allowed(String url) {
         HttpRequestBuilder builder = HttpRequestBuilder.newPost(url).withAuthorization("Bearer synthetic-token");

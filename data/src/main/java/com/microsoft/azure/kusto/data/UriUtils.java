@@ -69,7 +69,7 @@ public class UriUtils {
     }
 
     public static boolean isLocalAddress(String host) {
-        if (host.equals("localhost")
+        if (host.equalsIgnoreCase("localhost")
                 || host.equals("127.0.0.1")
                 || host.equals("::1")
                 || host.equals("[::1]")) {

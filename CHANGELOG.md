@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - data: empty cluster metadata now fails the request instead of marking the endpoint as validated without checking it.
 - data: when a streaming query follows a redirect (`client_max_redirect_count`, off by default), the request keeps its token only if the redirect target is trusted for a known cloud and, when the original request used `https://`, the target also uses `https://` (including loopback targets); otherwise the query fails with `KustoClientInvalidConnectionStringException`. Streaming queries now report client-side errors (`DataClientException`) as is instead of wrapping them in a `DataServiceException`.
 - data: `ClientImpl` skips authentication only for an `http://` URL whose host is exactly `localhost`. It previously matched any URL starting with `http://localhost`, such as `http://localhost.example.com`, and silently dropped the configured credentials.
-- data: `UriUtils.isLocalAddress` accepts a `127.` address only if it is a valid IPv4 literal (four octets, each 0-255); values such as `127.1.2.3.4` or `127.0.0.999` are no longer treated as loopback.
+- data: `UriUtils.isLocalAddress` accepts a `127.` address only if it is a valid IPv4 literal (four octets, each 0-255); values such as `127.1.2.3.4` or `127.0.0.999` are no longer treated as loopback. `localhost` is now matched case-insensitively, so `http://LOCALHOST` is treated the same as `http://localhost`.
 
 ### Added
 - data: `KustoTrustedEndpoints.validateTrustedEndpointForAnyCloud(String)`, `KustoTrustedEndpoints.validateKustoServiceResourceId(String, String, String)` and `CloudInfo.getEffectiveKustoServiceResourceId()`.
