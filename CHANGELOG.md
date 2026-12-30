@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- data: an authenticated client could send its bearer token over plain `http://` to a non-loopback host. `HttpRequestBuilder.build()` blocks this, but `ClientImpl` called it before the token was attached, so the check never saw the token. Requests are now built after the token is attached (queries, management commands, streaming queries and streaming ingestion), and an authenticated client rejects a non-loopback `http://` endpoint before sending any request or acquiring a token. Clients without credentials, such as a local emulator, can still use `http://`. The loopback check in `HttpRequestBuilder` now recognizes `localhost`, `127.x.x.x` and `::1`; it previously never matched.
+- data: `ClientImpl` checks that the endpoint is trusted for at least one known cloud before requesting cluster metadata, so an untrusted host no longer receives the unauthenticated metadata request. The cloud-specific check still runs once the metadata (and so the login endpoint) is known. `KustoTrustedEndpoints.validateTrustedEndpoint(String)` applies the same check before fetching metadata. Both honour `enableWellKnownKustoEndpointsValidation`, `setOverridePolicy` and `addTrustedHosts`.
+- data: the `KustoServiceResourceId` in cluster metadata, which sets the token scope, is now validated before a token is requested. The value checked is the one the scope is built from, after the `.kusto.` to `.kustomfa.` rewrite when MFA is required (see `CloudInfo.getEffectiveKustoServiceResourceId()`). It must be a well-known Kusto host for the metadata's login endpoint, the cluster host itself, a host trusted through `setOverridePolicy` or `addTrustedHosts`, or a loopback address. A blank value is ignored as before. The check applies only to authentication methods that derive the scope from the metadata; a fixed access token or a token callback is unaffected. When `enableWellKnownKustoEndpointsValidation` is false a warning is logged instead.
+- data: empty cluster metadata now fails the request instead of marking the endpoint as validated without checking it.
+- data: when a streaming query follows a redirect (`client_max_redirect_count`, off by default), the request keeps its token only if the redirect target is trusted for a known cloud; otherwise the query fails.
+
+### Added
+- data: `KustoTrustedEndpoints.validateTrustedEndpointForAnyCloud(String)`, `KustoTrustedEndpoints.validateKustoServiceResourceId(String, String, String)` and `CloudInfo.getEffectiveKustoServiceResourceId()`.
+
 ## [8.0.5] - 2026-12-23
 
 ### Fixed

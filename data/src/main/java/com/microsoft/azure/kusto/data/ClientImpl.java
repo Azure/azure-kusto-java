@@ -5,8 +5,10 @@ package com.microsoft.azure.kusto.data;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.URL;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
@@ -16,6 +18,7 @@ import org.jetbrains.annotations.NotNull;
 
 import com.azure.core.http.HttpClient;
 import com.azure.core.util.BinaryData;
+import com.microsoft.azure.kusto.data.auth.CloudDependentTokenProviderBase;
 import com.microsoft.azure.kusto.data.auth.CloudInfo;
 import com.microsoft.azure.kusto.data.auth.ConnectionStringBuilder;
 import com.microsoft.azure.kusto.data.auth.TokenProviderBase;
@@ -224,7 +227,8 @@ class ClientImpl extends BaseClient {
         return validateEndpointAsync()
                 .then(getAuthorizationHeaderValueAsync()
                         .doOnNext(requestBuilder::withAuthorization)
-                        .thenReturn(new KustoRequestContext(kr, requestBuilder.build())));
+                        // build() checks the request (e.g. no token over http://), so it must run after the token is attached
+                        .then(Mono.fromCallable(() -> new KustoRequestContext(kr, requestBuilder.build()))));
     }
 
     private Mono<Void> validateEndpointAsync() {
@@ -233,19 +237,44 @@ class ClientImpl extends BaseClient {
         }
 
         return Mono.defer(() -> {
-            // Reject before fetching metadata so that no request at all reaches a host we cannot validate
+            // Reject before fetching metadata so that no request at all reaches a host we cannot validate or trust
             try {
                 KustoTrustedEndpoints.validateEndpointHost(clusterUrl);
+                if (aadAuthenticationHelper != null) {
+                    validateSecureChannelForCredentials(clusterUrl);
+                }
+                KustoTrustedEndpoints.validateTrustedEndpointForAnyCloud(clusterUrl);
             } catch (KustoClientInvalidConnectionStringException e) {
                 return Mono.error(e);
             }
 
             return CloudInfo.retrieveCloudInfoForClusterAsync(clusterUrl, this.httpClient)
-                    .map(CloudInfo::getLoginEndpoint)
-                    .doOnNext(loginEndpoint -> KustoTrustedEndpoints.validateTrustedEndpoint(clusterUrl, loginEndpoint))
+                    .switchIfEmpty(Mono.error(() -> new DataClientException(clusterUrl, "Cluster metadata could not be retrieved")))
+                    .doOnNext(cloudInfo -> {
+                        KustoTrustedEndpoints.validateTrustedEndpoint(clusterUrl, cloudInfo.getLoginEndpoint());
+                        // Only providers that derive the token scope from the metadata need its resource ID to be trusted
+                        if (aadAuthenticationHelper instanceof CloudDependentTokenProviderBase) {
+                            KustoTrustedEndpoints.validateKustoServiceResourceId(cloudInfo.getEffectiveKustoServiceResourceId(), clusterUrl,
+                                    cloudInfo.getLoginEndpoint());
+                        }
+                    })
                     .doOnSuccess(ignored -> endpointValidated = true)
                     .then();
         });
+    }
+
+    private static void validateSecureChannelForCredentials(String clusterUrl) {
+        URL url;
+        try {
+            url = new URL(clusterUrl);
+        } catch (MalformedURLException e) {
+            throw new KustoClientInvalidConnectionStringException(clusterUrl, e.getMessage(), e);
+        }
+        if ("http".equalsIgnoreCase(url.getProtocol()) && !UriUtils.isLocalAddress(url.getHost())) {
+            throw new KustoClientInvalidConnectionStringException(String.format(
+                    "Cannot send credentials to the remote Kusto endpoint '%s' over an unencrypted channel (http://); use https://",
+                    clusterUrl));
+        }
     }
 
     @Override
@@ -332,7 +361,8 @@ class ClientImpl extends BaseClient {
 
         return getAuthorizationHeaderValueAsync()
                 .doOnNext(httpRequestBuilder::withAuthorization)
-                .then(MonitoredActivity.wrap(postAsync(httpRequestBuilder.build(), timeoutMs), "ClientImpl.executeStreamingIngest")
+                .then(MonitoredActivity.wrap(Mono.fromCallable(httpRequestBuilder::build).flatMap(request -> postAsync(request, timeoutMs)),
+                        "ClientImpl.executeStreamingIngest")
                         .publishOn(Schedulers.boundedElastic())
                         .map(response -> new KustoOperationResult(response, "v1"))
                         .onErrorMap(KustoServiceQueryError.class, e -> new DataClientException(clusterEndpoint, e.getMessage(), e))
@@ -422,8 +452,8 @@ class ClientImpl extends BaseClient {
         return getAuthorizationHeaderValueAsync()
                 .doOnNext(requestBuilder::withAuthorization)
                 .then(MonitoredActivity.wrap(
-                        postToStreamingOutputAsync(requestBuilder.build(), timeoutMs, 0,
-                                kr.getRedirectCount()),
+                        Mono.fromCallable(requestBuilder::build)
+                                .flatMap(request -> postToStreamingOutputAsync(request, timeoutMs, 0, kr.getRedirectCount())),
                         "ClientImpl.executeStreamingQuery", updateAndGetExecuteTracingAttributes(kr.getDatabase(), properties)));
     }
 

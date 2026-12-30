@@ -20,6 +20,7 @@ import com.azure.core.http.HttpResponse;
 import com.azure.core.util.Context;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.microsoft.azure.kusto.data.auth.endpoints.KustoTrustedEndpoints;
 import com.microsoft.azure.kusto.data.exceptions.DataServiceException;
 import com.microsoft.azure.kusto.data.exceptions.DataWebException;
 import com.microsoft.azure.kusto.data.exceptions.ExceptionUtils;
@@ -114,6 +115,10 @@ public abstract class BaseClient implements Client, StreamingClient {
                         return redirectLocation
                                 .filter(location -> !location.getValue().equals(request.getUrl().toString()))
                                 .map(location -> {
+                                    // Never forward credentials to a host that is not a trusted Kusto endpoint
+                                    if (request.getHeaders().getValue(HttpHeaderName.AUTHORIZATION) != null) {
+                                        KustoTrustedEndpoints.validateTrustedEndpointForAnyCloud(location.getValue());
+                                    }
                                     HttpRequest redirectRequest = HttpRequestBuilder
                                             .fromExistingRequest(request)
                                             .withURL(location.getValue())
