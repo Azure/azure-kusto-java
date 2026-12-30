@@ -286,6 +286,17 @@ public class WellKnownKustoEndpointsTests {
     }
 
     @Test
+    @DisplayName("Loopback hosts are trusted regardless of case, as endpoints and as metadata resource IDs")
+    public void wellKnownKustoEndpoints_MixedCaseLoopbackTrusted() {
+        for (String loopback : new String[] {"https://LOCALHOST:8443", "https://LocalHost"}) {
+            Assertions.assertDoesNotThrow(() -> KustoTrustedEndpoints.validateTrustedEndpoint(loopback, DEFAULT_PUBLIC_LOGIN_URL));
+            Assertions.assertDoesNotThrow(() -> KustoTrustedEndpoints.validateTrustedEndpointForAnyCloud(loopback));
+            Assertions.assertDoesNotThrow(
+                    () -> KustoTrustedEndpoints.validateKustoServiceResourceId(loopback, "https://mycluster.kusto.windows.net", DEFAULT_PUBLIC_LOGIN_URL));
+        }
+    }
+
+    @Test
     public void wellKnownKustoEndpoints_OverrideTest() throws KustoClientInvalidConnectionStringException, URISyntaxException {
         try {
             KustoTrustedEndpoints.setOverridePolicy(hostname -> true);

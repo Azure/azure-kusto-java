@@ -17,8 +17,8 @@ import com.azure.core.http.HttpMethod;
 import com.azure.core.http.HttpRequest;
 import com.azure.core.util.BinaryData;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.microsoft.azure.kusto.data.UriUtils;
 import com.microsoft.azure.kusto.data.Utils;
-import com.microsoft.azure.kusto.data.auth.CloudInfo;
 import com.microsoft.azure.kusto.data.exceptions.DataClientException;
 import com.microsoft.azure.kusto.data.req.KustoRequest;
 
@@ -117,7 +117,7 @@ public class HttpRequestBuilder {
         if (hasAuth) {
             URL url = request.getUrl();
             boolean isHttp = url.getProtocol().equalsIgnoreCase("http");
-            boolean isLocalhost = url.getHost().equalsIgnoreCase(CloudInfo.LOCALHOST);
+            boolean isLocalhost = UriUtils.isLocalAddress(url.getHost());
 
             if (isHttp) {
                 if (isLocalhost) {

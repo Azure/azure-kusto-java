@@ -69,17 +69,21 @@ public class UriUtils {
     }
 
     public static boolean isLocalAddress(String host) {
-        if (host.equals("localhost")
+        if (host.equalsIgnoreCase("localhost")
                 || host.equals("127.0.0.1")
                 || host.equals("::1")
                 || host.equals("[::1]")) {
             return true;
         }
 
-        if (host.startsWith("127.") && host.length() <= 15 && host.length() >= 9) {
-            for (int i = 0; i < host.length(); i++) {
-                char c = host.charAt(i);
-                if (c != '.' && (c < '0' || c > '9')) {
+        if (host.startsWith("127.")) {
+            // Must be a valid IPv4 literal: four decimal octets, each 0-255
+            String[] octets = host.split("\\.", -1);
+            if (octets.length != 4) {
+                return false;
+            }
+            for (String octet : octets) {
+                if (octet.isEmpty() || octet.length() > 3 || !octet.chars().allMatch(c -> c >= '0' && c <= '9') || Integer.parseInt(octet) > 255) {
                     return false;
                 }
             }

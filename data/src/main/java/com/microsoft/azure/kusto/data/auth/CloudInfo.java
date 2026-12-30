@@ -232,13 +232,16 @@ public class CloudInfo implements TraceableAttributes, Serializable {
     }
 
     public String determineScope() throws URISyntaxException {
-        String resourceUrl = getKustoServiceResourceId();
-        if (isLoginMfaRequired()) {
-            resourceUrl = resourceUrl.replace(".kusto.", ".kustomfa.");
-        }
-
-        resourceUrl = StringUtils.appendIfMissing(resourceUrl, "/");
+        String resourceUrl = StringUtils.appendIfMissing(getEffectiveKustoServiceResourceId(), "/");
         return resourceUrl + ".default";
+    }
+
+    /**
+     * @return The resource ID that the token scope is derived from: the KustoServiceResourceId, with the MFA host when MFA is required.
+     */
+    public String getEffectiveKustoServiceResourceId() {
+        String resourceUrl = getKustoServiceResourceId();
+        return isLoginMfaRequired() && resourceUrl != null ? resourceUrl.replace(".kusto.", ".kustomfa.") : resourceUrl;
     }
 
 }

@@ -87,9 +87,100 @@ public class KustoTrustedEndpoints {
         try {
             // TODO: if this method will be used, replace the sync retrieveCloudInfoForCluster with the async one
             String host = getTrustHost(new URI(uri));
+            validateHostnameIsTrustedInAnyCloud(host);
             validateHostnameIsTrusted(host, CloudInfo.retrieveCloudInfoForCluster(uri).getLoginEndpoint());
         } catch (URISyntaxException ex) {
             throw new KustoClientInvalidConnectionStringException(ex);
+        }
+    }
+
+    /**
+     * Throw an exception if the endpoint is not trusted for any known cloud. Use this before requesting cluster metadata,
+     * when the login endpoint (and so the cloud) is not yet known. Once the metadata is known, also call
+     * {@link #validateTrustedEndpoint(String, String)}.
+     * When {@link #enableWellKnownKustoEndpointsValidation} is false this check does nothing; the cloud-specific check logs the warning.
+     *
+     * @param uri Kusto endpoint URI
+     * @throws KustoClientInvalidConnectionStringException - Endpoint is not trusted for any known cloud
+     */
+    public static void validateTrustedEndpointForAnyCloud(String uri) throws KustoClientInvalidConnectionStringException {
+        Ensure.argIsNotNull(uri, "uri");
+        String bareHost = getBareHost(uri);
+        if (bareHost != null) {
+            validateHostnameIsTrustedInAnyCloud(bareHost);
+            return;
+        }
+        try {
+            validateHostnameIsTrustedInAnyCloud(getTrustHost(new URI(uri)));
+        } catch (URISyntaxException ex) {
+            throw new KustoClientInvalidConnectionStringException(uri, ex.getMessage(), ex);
+        }
+    }
+
+    /**
+     * Throw an exception if the Kusto service resource ID returned in cluster metadata (which determines the token scope)
+     * is not trusted. It is trusted if its host is a well-known Kusto host for the login endpoint, is the cluster host, is
+     * explicitly trusted through {@link #setOverridePolicy} or {@link #addTrustedHosts}, or is a loopback address.
+     * A blank resource ID is ignored. When {@link #enableWellKnownKustoEndpointsValidation} is false, a warning is logged instead.
+     *
+     * @param resourceId    The KustoServiceResourceId from the cluster metadata
+     * @param clusterUrl    The cluster the metadata was retrieved from
+     * @param loginEndpoint The login endpoint from the same metadata
+     * @throws KustoClientInvalidConnectionStringException - The resource ID is not trusted
+     */
+    public static void validateKustoServiceResourceId(String resourceId, String clusterUrl, String loginEndpoint)
+            throws KustoClientInvalidConnectionStringException {
+        if (resourceId == null || resourceId.trim().isEmpty()) {
+            return;
+        }
+
+        String host = null;
+        try {
+            host = requireHost(new URI(resourceId));
+        } catch (URISyntaxException | KustoClientInvalidConnectionStringException ignored) {
+            // Reported below as untrusted
+        }
+
+        if (host != null && isTrustedResourceHost(host, clusterUrl, loginEndpoint)) {
+            return;
+        }
+
+        if (!enableWellKnownKustoEndpointsValidation) {
+            log.warn("Cluster '{}' returned an untrusted KustoServiceResourceId '{}'; please see https://aka.ms/kustotrustedendpoints.", clusterUrl,
+                    resourceId);
+            return;
+        }
+
+        throw new KustoClientInvalidConnectionStringException(
+                String.format(
+                        "$$ALERT[ValidateKustoServiceResourceId]: Cluster '%s' returned an untrusted KustoServiceResourceId '%s'; please see https://aka.ms/kustotrustedendpoints",
+                        clusterUrl, resourceId));
+    }
+
+    private static boolean isTrustedResourceHost(String host, String clusterUrl, String loginEndpoint) {
+        if (UriUtils.isLocalAddress(host)) {
+            return true;
+        }
+
+        FastSuffixMatcher wellKnown = matchers.get(loginEndpoint);
+        if (wellKnown != null && wellKnown.isMatch(host)) {
+            return true;
+        }
+
+        Predicate<String> override = overrideMatcher;
+        if (override != null && override.test(host)) {
+            return true;
+        }
+
+        FastSuffixMatcher additional = additionalMatcher;
+        if (additional != null && additional.isMatch(host)) {
+            return true;
+        }
+
+        try {
+            return host.equalsIgnoreCase(getTrustHost(new URI(clusterUrl)));
+        } catch (URISyntaxException | KustoClientInvalidConnectionStringException ex) {
+            return false;
         }
     }
 
@@ -237,26 +328,10 @@ public class KustoTrustedEndpoints {
     }
 
     private static void validateHostnameIsTrusted(String hostname, String loginEndpoint) {
-        // The loopback is unconditionally allowed (since we trust ourselves)
-        if (UriUtils.isLocalAddress(hostname)) {
-            return;
-        }
-
-        // Either check the override matcher OR the matcher:
-        Predicate<String> override = overrideMatcher;
-        if (override != null) {
-            if (override.test(hostname)) {
-                return;
-            }
-        } else {
+        if (isHostnameTrusted(hostname, wellKnown -> {
             FastSuffixMatcher matcher = matchers.get(loginEndpoint);
-            if (matcher != null && matcher.isMatch(hostname)) {
-                return;
-            }
-        }
-
-        FastSuffixMatcher matcher = additionalMatcher;
-        if (matcher != null && matcher.isMatch(hostname)) {
+            return matcher != null && matcher.isMatch(wellKnown);
+        })) {
             return;
         }
 
@@ -265,7 +340,36 @@ public class KustoTrustedEndpoints {
             return;
         }
 
-        throw new KustoClientInvalidConnectionStringException(
+        throw untrustedHostname(hostname);
+    }
+
+    private static void validateHostnameIsTrustedInAnyCloud(String hostname) {
+        if (!enableWellKnownKustoEndpointsValidation
+                || isHostnameTrusted(hostname, wellKnown -> matchers.values().stream().anyMatch(matcher -> matcher.isMatch(wellKnown)))) {
+            return;
+        }
+
+        throw untrustedHostname(hostname);
+    }
+
+    private static boolean isHostnameTrusted(String hostname, Predicate<String> wellKnownMatcher) {
+        // The loopback is unconditionally allowed (since we trust ourselves)
+        if (UriUtils.isLocalAddress(hostname)) {
+            return true;
+        }
+
+        // Either check the override matcher OR the well-known matchers:
+        Predicate<String> override = overrideMatcher;
+        if (override != null ? override.test(hostname) : wellKnownMatcher.test(hostname)) {
+            return true;
+        }
+
+        FastSuffixMatcher matcher = additionalMatcher;
+        return matcher != null && matcher.isMatch(hostname);
+    }
+
+    private static KustoClientInvalidConnectionStringException untrustedHostname(String hostname) {
+        return new KustoClientInvalidConnectionStringException(
                 String.format(
                         "$$ALERT[ValidateHostnameIsTrusted]: Can't communicate with '%s' as this hostname is currently not trusted; please see https://aka.ms/kustotrustedendpoints",
                         hostname));
