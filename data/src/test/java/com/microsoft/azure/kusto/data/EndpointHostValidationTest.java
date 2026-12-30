@@ -275,6 +275,20 @@ public class EndpointHostValidationTest {
     }
 
     @Test
+    @DisplayName("A streaming query redirect never downgrades a request carrying a token from https:// to http://, even to loopback")
+    void streamingQueryRedirectHttpsToHttpLoopback_noTokenForwarded() throws URISyntaxException {
+        RecordingHttpClient server = new RecordingHttpClient();
+        server.redirectQueriesTo = "http://127.0.0.1:8123";
+
+        Exception ex = runStreamingQueryWithRedirects("https://trusted" + UUID.randomUUID().toString().replace("-", "") + ".kusto.windows.net", server);
+
+        Assertions.assertTrue(ex instanceof KustoClientInvalidConnectionStringException,
+                "query should fail with KustoClientInvalidConnectionStringException, got: " + ex);
+        Assertions.assertTrue(server.requests.stream().noneMatch(r -> r.url.startsWith("http://127.0.0.1")),
+                "no request may reach the loopback listener, got: " + describe(server));
+    }
+
+    @Test
     @DisplayName("A remote host whose name starts with 'localhost' keeps its credentials, so plain http:// is rejected")
     void httpLocalhostPrefixedRemoteHost_credentialsKept_rejected() throws URISyntaxException {
         KustoTrustedEndpoints.enableWellKnownKustoEndpointsValidation = false;

@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.lang.invoke.MethodHandles;
+import java.net.URI;
 import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
@@ -25,6 +26,7 @@ import com.microsoft.azure.kusto.data.exceptions.DataClientException;
 import com.microsoft.azure.kusto.data.exceptions.DataServiceException;
 import com.microsoft.azure.kusto.data.exceptions.DataWebException;
 import com.microsoft.azure.kusto.data.exceptions.ExceptionUtils;
+import com.microsoft.azure.kusto.data.exceptions.KustoClientInvalidConnectionStringException;
 import com.microsoft.azure.kusto.data.exceptions.OneApiError;
 import com.microsoft.azure.kusto.data.exceptions.ThrottleException;
 import com.microsoft.azure.kusto.data.exceptions.WebException;
@@ -96,6 +98,16 @@ public abstract class BaseClient implements Client, StreamingClient {
                 .doFinally(ignored -> closeResourcesIfNeeded(state.isReturnInputStream(), state.getHttpResponse()));
     }
 
+    // Never forward credentials to an untrusted host, or downgrade a request carrying them from https:// to another scheme
+    // (not even to loopback, where the listener may belong to another user)
+    private static void validateRedirectForCredentials(HttpRequest request, String location) {
+        KustoTrustedEndpoints.validateTrustedEndpointForAnyCloud(location);
+        if ("https".equalsIgnoreCase(request.getUrl().getProtocol()) && !"https".equalsIgnoreCase(URI.create(location).getScheme())) {
+            throw new KustoClientInvalidConnectionStringException(String.format(
+                    "Cannot follow a redirect from '%s' to '%s': a request carrying credentials must stay on https://", request.getUrl(), location));
+        }
+    }
+
     private Mono<InputStream> handleErrorResponse(HttpResponse httpResponse, ResponseState state, HttpRequest request,
             long timeoutMs, int currentRedirectCounter, int maxRedirectCount) {
         return Utils.getResponseBody(httpResponse)
@@ -117,9 +129,8 @@ public abstract class BaseClient implements Client, StreamingClient {
                         return redirectLocation
                                 .filter(location -> !location.getValue().equals(request.getUrl().toString()))
                                 .map(location -> {
-                                    // Never forward credentials to a host that is not a trusted Kusto endpoint
                                     if (request.getHeaders().getValue(HttpHeaderName.AUTHORIZATION) != null) {
-                                        KustoTrustedEndpoints.validateTrustedEndpointForAnyCloud(location.getValue());
+                                        validateRedirectForCredentials(request, location.getValue());
                                     }
                                     HttpRequest redirectRequest = HttpRequestBuilder
                                             .fromExistingRequest(request)
